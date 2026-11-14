@@ -87,15 +87,34 @@ pub fn safe_join(root: &Path, name: &str) -> Result<PathBuf, PathError> {
             _ => return Err(PathError::WeirdComponent(part.to_string())),
         }
     }
-    // If an ancestor already exists as a link, writing through it escapes the root.
-    if let Ok(existing) = out.canonicalize() {
-        let root_real = root
-            .canonicalize()
-            .map_err(|e| PathError::Io(e.to_string()))?;
-        if !existing.starts_with(&root_real) {
-            return Err(PathError::Traversal(name.to_string()));
+    // Canonicalising only `out` is not enough: for `link/new.txt`, the leaf does
+    // not exist yet, while `link` may already point outside the extraction root.
+    // Resolve the nearest existing ancestor instead, so a pre-existing symlink or
+    // Windows directory junction cannot redirect the subsequent create_dir_all /
+    // File::create calls.
+    let root_real = root
+        .canonicalize()
+        .map_err(|e| PathError::Io(e.to_string()))?;
+    let mut probe = out.as_path();
+    loop {
+        match probe.symlink_metadata() {
+            Ok(_) => break,
+            Err(_) => match probe.parent() {
+                Some(parent) => probe = parent,
+                None => return Err(PathError::Io(format!("無法解析目標路徑：{}", out.display()))),
+            },
         }
-    } else if out.symlink_metadata().is_ok() {
+    }
+    let existing = probe.canonicalize().map_err(|_| {
+        // A dangling symlink cannot be canonicalised.  Treat it as traversal rather
+        // than an opaque I/O error so the UI explains why the member was skipped.
+        if probe.symlink_metadata().is_ok() {
+            PathError::Traversal(name.to_string())
+        } else {
+            PathError::Io(format!("無法解析既有路徑：{}", probe.display()))
+        }
+    })?;
+    if !existing.starts_with(&root_real) {
         return Err(PathError::Traversal(name.to_string()));
     }
     Ok(out)

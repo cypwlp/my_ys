@@ -70,6 +70,30 @@ export interface ExtractRequest {
   overwrite: Overwrite;
   repairNames: boolean;
   testOnly: boolean;
+  maxBytes?: number;
+}
+
+export interface ExtractionPlan {
+  selectedItems: number;
+  totalSize: number;
+  totalPacked: number;
+  ratio: number | null;
+  availableBytes: number;
+  maxBytes: number;
+  limitExceeded: boolean;
+  diskShortfall: number;
+  warnings: string[];
+}
+
+export type EditAction =
+  | { kind: "add"; sources: string[]; prefix: string }
+  | { kind: "delete"; members: string[] }
+  | { kind: "rename"; member: string; newName: string };
+
+export interface EditRequest {
+  archive: string;
+  password?: string;
+  action: EditAction;
 }
 
 export interface CompressOptions {
@@ -105,8 +129,16 @@ export interface Job {
   detail: string;
   items: number;
   bytes: number;
+  done: number;
+  total: number;
+  startedAt: number;
   blocked: number;
   error: string | null;
+}
+
+export interface StartupRequest {
+  path: string;
+  action: "open" | "extract" | "compress";
 }
 
 export interface Snapshot {
@@ -126,5 +158,6 @@ export interface Settings {
   repairNames: boolean;
   openAfterExtract: boolean;
   useRecycleBin: boolean;
+  maxExtractGb: number;
   history: string[];
 }

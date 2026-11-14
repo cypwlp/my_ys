@@ -99,6 +99,23 @@ pub struct ExtractRequest {
     pub overwrite: Overwrite,
     pub repair_names: bool,
     pub test_only: bool,
+    /// Hard cap for bytes written during this extraction. Zero means unlimited.
+    #[serde(default)]
+    pub max_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractionPlan {
+    pub selected_items: usize,
+    pub total_size: u64,
+    pub total_packed: u64,
+    pub ratio: Option<f64>,
+    pub available_bytes: u64,
+    pub max_bytes: u64,
+    pub limit_exceeded: bool,
+    pub disk_shortfall: u64,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -120,6 +137,32 @@ impl Outcome {
         self.ok = false;
         self.errors.push(msg.into());
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum EditAction {
+    Add {
+        sources: Vec<String>,
+        #[serde(default)]
+        prefix: String,
+    },
+    Delete {
+        members: Vec<String>,
+    },
+    Rename {
+        member: String,
+        new_name: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditRequest {
+    pub archive: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    pub action: EditAction,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

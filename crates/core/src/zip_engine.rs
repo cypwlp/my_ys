@@ -287,6 +287,12 @@ impl Engine for ZipEngine {
                 out.items += 1;
                 continue;
             }
+            if req.max_bytes > 0 && out.bytes_out.saturating_add(f.size()) > req.max_bytes {
+                return Err(EngineError::Quota(format!(
+                    "下一個檔案會超過 {} 上限",
+                    crate::human::size(req.max_bytes)
+                )));
+            }
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| EngineError::Io(e.to_string()))?;
             }

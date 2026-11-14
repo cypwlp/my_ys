@@ -32,8 +32,20 @@ pub struct Job {
     pub detail: String,
     pub items: usize,
     pub bytes: u64,
+    /// Bytes reported by the active engine, not only the final total.
+    pub done: u64,
+    pub total: u64,
+    /// Unix epoch milliseconds, used by the UI for speed and ETA.
+    pub started_at: u64,
     pub blocked: usize,
     pub error: Option<String>,
+}
+
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 #[derive(Default)]
@@ -91,6 +103,9 @@ impl Jobs {
                 detail,
                 items: 0,
                 bytes: 0,
+                done: 0,
+                total: 0,
+                started_at: epoch_ms(),
                 blocked: 0,
                 error: None,
             },
@@ -103,6 +118,8 @@ impl Jobs {
         if let Ok(mut inner) = self.inner.write() {
             if let Some(job) = inner.jobs.get_mut(&id) {
                 job.percent = p.fraction.map(|f| (f * 100.0).round()).unwrap_or(-1.0);
+                job.done = p.done;
+                job.total = p.total;
                 if !p.summary.is_empty() {
                     job.detail = p.summary.clone();
                 }
@@ -117,6 +134,7 @@ impl Jobs {
                 job.state = state;
                 job.items = items;
                 job.bytes = bytes;
+                job.done = bytes;
                 job.blocked = blocked;
                 job.error = error;
                 if state != JobState::Running {

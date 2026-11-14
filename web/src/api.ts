@@ -2,13 +2,16 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   ArchiveInfo,
   CompressOptions,
+  EditRequest,
   EngineRow,
   Entry,
   ExtractRequest,
+  ExtractionPlan,
   Job,
   Listener,
   Settings,
   Snapshot,
+  StartupRequest,
 } from "./types";
 
 /** True inside the Tauri shell; false when the same UI is opened in a browser. */
@@ -65,6 +68,7 @@ export const defaultSettings: Settings = {
   repairNames: true,
   openAfterExtract: true,
   useRecycleBin: true,
+  maxExtractGb: 64,
   history: ["D:/demo/demo.zip", "D:/下載/軟體包.7z"],
 };
 
@@ -77,18 +81,20 @@ const mockCancelled = new Set<number>();
 
 function mockStart(kind: string, label: string): number {
   const id = mockNextId++;
-  mockJobs.push({ id, kind, label, state: "Running", percent: -1, detail: "進行中", items: 0, bytes: 0, blocked: 0, error: null });
+  mockJobs.push({ id, kind, label, state: "Running", percent: -1, detail: "進行中", items: 0, bytes: 0, done: 0, total: 81_000, startedAt: Date.now(), blocked: 0, error: null });
   const started = Date.now();
   const tick = setInterval(() => {
     const job = mockJobs.find((j) => j.id === id);
     if (!job || mockCancelled.has(id)) return clearInterval(tick);
     const pct = Math.min(100, ((Date.now() - started) / 2400) * 100);
     job.percent = pct;
+    job.done = Math.round((pct / 100) * job.total);
     job.detail = `模擬 ${Math.round(pct)}%`;
     if (pct >= 100) {
       job.state = "Done";
       job.items = 3;
       job.bytes = 81_000;
+      job.done = 81_000;
       job.detail = "完成";
       clearInterval(tick);
     }
@@ -104,10 +110,10 @@ function mockSnapshot(): Snapshot {
 // ------------------------------------------------------------------- commands
 
 export const api = {
-  /** The path the shell handed us on the command line, consumed once. */
-  startupPath(): Promise<string | null> {
+  /** The action and path handed to us by the shell, consumed once. */
+  startupRequest(): Promise<StartupRequest | null> {
     if (!inTauri) return Promise.resolve(null);
-    return invoke<string | null>("take_startup_path");
+    return invoke<StartupRequest | null>("take_startup_request");
   },
 
   async open(archive: string, password?: string): Promise<ArchiveInfo> {
@@ -126,10 +132,45 @@ export const api = {
     return invoke<ArchiveInfo>("open_member", { archive, member, password: password ?? null });
   },
 
+  async planExtract(req: ExtractRequest): Promise<ExtractionPlan> {
+    if (!inTauri) {
+      const selected = req.members.length > 0 ? mockArchive.entries.filter((e) => req.members.some((m) => e.path === m || e.path.startsWith(`${m.replace(/\/$/, "")}/`))) : mockArchive.entries;
+      const totalSize = selected.reduce((sum, e) => sum + e.size, 0);
+      const totalPacked = selected.reduce((sum, e) => sum + (e.packed ?? 0), 0);
+      return {
+        selectedItems: selected.filter((e) => !e.isDir).length,
+        totalSize,
+        totalPacked,
+        ratio: totalPacked > 0 ? totalSize / totalPacked : null,
+        availableBytes: 512 * 1024 ** 3,
+        maxBytes: req.maxBytes ?? 0,
+        limitExceeded: false,
+        diskShortfall: 0,
+        warnings: [],
+      };
+    }
+    return invoke<ExtractionPlan>("plan_extract", { req });
+  },
+
+  previewMember(archive: string, member: string, password?: string): Promise<string> {
+    if (!inTauri) return Promise.resolve(`D:/demo/preview/${member.split("/").pop() ?? member}`);
+    return invoke<string>("preview_member", { archive, member, password: password ?? null });
+  },
+
+  openFile(path: string): Promise<void> {
+    if (!inTauri) return Promise.resolve();
+    return invoke<void>("open_file", { path });
+  },
+
   /** Returns the job id; progress arrives through `snapshot`. */
   async startExtract(req: ExtractRequest): Promise<number> {
     if (!inTauri) return mockStart(req.testOnly ? "test" : "extract", req.archive.split(/[/\\]/).pop() ?? req.archive);
     return invoke<number>("start_extract", { req });
+  },
+
+  async startEdit(req: EditRequest): Promise<number> {
+    if (!inTauri) return mockStart("edit", req.archive.split(/[/\\]/).pop() ?? req.archive);
+    return invoke<number>("start_edit", { req });
   },
 
   async startCompress(opts: CompressOptions): Promise<number> {
@@ -164,9 +205,9 @@ export const api = {
   engines(): Promise<EngineRow[]> {
     if (!inTauri) {
       return Promise.resolve([
-        { id: "tar-managed", kind: "Managed", formats: [["tar", true], ["tar.gz", true], ["tar.bz2", true], ["tar.xz", false], ["tar.zst", false]], path: null },
+        { id: "tar-managed", kind: "Managed", formats: [["tar", true], ["tar.gz", true], ["tar.bz2", true], ["tar.xz", false], ["tar.zst", true]], path: null },
         { id: "zip-managed", kind: "Managed", formats: [["ZIP", true]], path: null },
-        { id: "codec-managed", kind: "Managed", formats: [["gzip", false], ["bzip2", false], ["xz", false], ["zstd", false]], path: null },
+        { id: "codec-managed", kind: "Managed", formats: [["gzip", true], ["bzip2", true], ["xz", false], ["zstd", true]], path: null },
       ]);
     }
     return invoke<EngineRow[]>("list_engines");
@@ -200,6 +241,27 @@ export const api = {
   shellInstalled(): Promise<boolean> {
     if (!inTauri) return Promise.resolve(false);
     return invoke<boolean>("shell_is_installed");
+  },
+
+  shellInstall(): Promise<void> {
+    if (!inTauri) return Promise.resolve();
+    return invoke<void>("shell_install");
+  },
+
+  shellUninstall(): Promise<void> {
+    if (!inTauri) return Promise.resolve();
+    return invoke<void>("shell_uninstall");
+  },
+
+
+  pathExists(path: string): Promise<boolean> {
+    if (!inTauri) return Promise.resolve(false);
+    return invoke<boolean>("path_exists", { path });
+  },
+
+  revealPath(path: string): Promise<void> {
+    if (!inTauri) return Promise.resolve();
+    return invoke<void>("reveal_path", { path });
   },
 
   recycle(paths: string[]): Promise<void> {

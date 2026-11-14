@@ -242,7 +242,15 @@ impl Engine for CodecEngine {
         std::fs::create_dir_all(dest_dir).map_err(|e| EngineError::Io(e.to_string()))?;
         let target = pathguard::safe_join(dest_dir, &member)
             .map_err(|e| EngineError::PathTraversal(e.to_string()))?;
-        let written = codec::decode_to_file(archive, &target, format)?;
+        let written = match codec::decode_to_file_limited(archive, &target, format, req.max_bytes) {
+            Ok(written) => written,
+            Err(error) => {
+                // A quota failure must not leave a truncated payload that looks
+                // like a successfully extracted file to another program.
+                let _ = std::fs::remove_file(&target);
+                return Err(error);
+            }
+        };
         report(Progress {
             fraction: Some(1.0),
             done: written,

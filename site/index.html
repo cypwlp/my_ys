@@ -40,7 +40,7 @@
   <main id="top">
     <section class="hero">
       <div class="hero-copy">
-        <div class="eyebrow"><span class="pulse"></span>最新版本 <span data-release-version>v0.1.1</span></div>
+        <div class="eyebrow"><span class="pulse"></span>最新版本 <span data-release-version>v0.2.0</span></div>
         <h1>壓縮與解壓，<br /><span>快而清楚。</span></h1>
         <p class="lede">QuickArc 是一個乾淨、跨平台的桌面壓縮工具。沒有帳號、沒有廣告，也不把檔案送到遠端處理。</p>
         <div class="hero-actions">
@@ -99,7 +99,7 @@
         <article class="feature-card">
           <div class="feature-icon">◎</div>
           <h3>清楚的進度</h3>
-          <p>比例、體積與目前項目即時顯示，長時間工作不再是一片空白。</p>
+          <p>比例、體積、速度與預估剩餘時間即時顯示，長時間工作不再是一片空白。</p>
         </article>
         <article class="feature-card">
           <div class="feature-icon">⌁</div>
@@ -113,8 +113,18 @@
         </article>
         <article class="feature-card wide">
           <div class="feature-icon">↗</div>
-          <h3>安全路徑防護</h3>
-          <p>解壓前阻擋逃出目標資料夾的路徑；同名檔案可選擇跳過、覆蓋或自動改名。</p>
+          <h3>安全路徑與解壓上限</h3>
+          <p>阻擋逃出目標資料夾的路徑，並在寫檔前檢查磁碟空間、壓縮比與可調整的解壓上限。</p>
+        </article>
+        <article class="feature-card">
+          <div class="feature-icon">✎</div>
+          <h3>壓縮包內編輯</h3>
+          <p>直接加入、刪除與重新命名項目；重建並驗證成功後才替換原檔。</p>
+        </article>
+        <article class="feature-card">
+          <div class="feature-icon">⟳</div>
+          <h3>內建更新</h3>
+          <p>檢查簽章更新、顯示下載進度，並在 macOS／Linux 完成後重新啟動。</p>
         </article>
       </div>
     </section>
@@ -171,7 +181,7 @@
       </div>
 
       <div class="download-footer">
-        <p><span class="pulse"></span><span data-release-version>v0.1.1</span> · Windows / macOS / Linux</p>
+        <p><span class="pulse"></span><span data-release-version>v0.2.0</span> · Windows / macOS / Linux</p>
         <div>
           <a data-download="release-page" href="https://github.com/cypwlp/my_ys/releases/latest">所有版本與更新紀錄</a>
           <a data-download="checksums" href="https://github.com/cypwlp/my_ys/releases/latest">SHA-256 校驗值</a>
@@ -183,13 +193,13 @@
       <div class="formats-copy">
         <p class="kicker">FORMATS</p>
         <h2>常用格式，開箱即用。</h2>
-        <p>內建引擎直接處理常用格式；若系統已安裝 7-Zip，QuickArc 也能自動接手更多壓縮類型。</p>
+        <p>安裝包隨附經 SHA-256 驗證的 7-Zip 26.06，7z、RAR 與加密 ZIP 下載後即可使用。</p>
         <a class="text-link" href="https://github.com/cypwlp/my_ys" target="_blank" rel="noreferrer">查看完整技術實作 <span>↗</span></a>
       </div>
       <div class="format-cloud" aria-label="支援格式">
         <span>7Z</span><span>ZIP</span><span>TAR</span><span>TAR.GZ</span><span>TAR.BZ2</span><span>TAR.ZST</span><span>GZ</span><span>BZ2</span><span>XZ</span><span>ZST</span><span>RAR*</span><span>SPLIT*</span>
       </div>
-      <p class="fine-print">* 視本機 7-Zip 引擎能力而定。</p>
+      <p class="fine-print">* RAR 與分卷讀取由隨附 7-Zip 提供。</p>
     </section>
 
     <section class="security section">
@@ -199,7 +209,7 @@
       </div>
       <div class="security-points">
         <p><strong>無帳號、無後台服務。</strong> QuickArc 不會把壓縮包或檔名送到伺服器。</p>
-        <p><strong>未簽章提醒。</strong> 目前發行檔尚未購買 Windows 程式碼簽章或 Apple notarization，系統可能顯示安全提示。</p>
+        <p><strong>簽章視發行設定。</strong> 專案已支援 Windows Authenticode 與 Apple notarization；若該次 Release 未配置憑證，系統仍可能顯示提示。</p>
         <p><strong>可自行驗證。</strong> 每個 Release 都提供 SHA-256 校驗值，並可從 GitHub 查看原始碼與建置流程。</p>
       </div>
     </section>
@@ -224,11 +234,11 @@
         </details>
         <details>
           <summary>Windows SmartScreen 跳出警告正常嗎？<span>+</span></summary>
-          <p>目前執行檔未做程式碼簽章，因此可能出現警告。請先比對 Release 頁面上的 SHA-256 值，再決定是否執行。</p>
+          <p>若該次發行未配置程式碼簽章，可能出現警告。請先比對 Release 頁面上的 SHA-256 值，再決定是否執行。</p>
         </details>
         <details>
           <summary>可以處理 RAR 或密碼壓縮包嗎？<span>+</span></summary>
-          <p>視本機 7-Zip 能力而定。QuickArc 會自動偵測可用的外部引擎，並在設定頁顯示各格式的讀寫能力。</p>
+          <p>可以。QuickArc 隨附 7-Zip 26.06，支援 RAR 讀取與加密 ZIP；設定頁會顯示每個引擎實際具備的讀寫能力。</p>
         </details>
       </div>
     </section>

@@ -144,6 +144,7 @@ pub fn open_nested(
         overwrite: Overwrite::Always,
         repair_names: true,
         test_only: false,
+        max_bytes: 0,
     };
     let done = ops.extract(&req, &mut |_| {}, None)?;
     if done.items == 0 {

@@ -31,7 +31,9 @@ const FORMATS: { value: Format; label: string }[] = [
   { value: "Tar", label: "tar" },
 ];
 
-const IS_WINDOWS = /Windows/i.test(navigator.userAgent);
+const PLATFORM = /Windows/i.test(navigator.userAgent) ? "windows" : /Mac/i.test(navigator.userAgent) ? "macos" : "linux";
+const SHELL_TITLE = PLATFORM === "windows" ? "Windows 檔案總管整合" : PLATFORM === "macos" ? "macOS Finder 整合" : "Linux 桌面整合";
+const SHELL_SUPPORTED = PLATFORM !== "macos";
 
 const OVERWRITE: { value: Overwrite; label: string; hint: string }[] = [
   { value: "KeepBoth", label: "改名保留兩者", hint: "已存在時自動加上 (2)、(3)…" },
@@ -58,6 +60,7 @@ export default function SettingsDialog({
   const [regText, setRegText] = useState("");
   const [regInstalled, setRegInstalled] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [shellBusy, setShellBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -93,7 +96,7 @@ export default function SettingsDialog({
       <Tabs value={tab} onChange={(_, v) => setTab(v)} sx={{ px: 3, borderBottom: 1, borderColor: "divider" }}>
         <Tab label="一般" />
         <Tab label="引擎" />
-        {IS_WINDOWS && <Tab label="Windows 檔案總管整合" />}
+        <Tab label={SHELL_TITLE} />
       </Tabs>
       <DialogContent sx={{ pt: "16px !important" }}>
         {tab === 0 && (
@@ -184,6 +187,16 @@ export default function SettingsDialog({
               />
             </Box>
 
+            <TextField
+              type="number"
+              label="單次解壓上限（GB）"
+              value={draft.maxExtractGb}
+              onChange={(e) => patch({ maxExtractGb: Math.max(0, Math.min(4096, Number(e.target.value) || 0)) })}
+              helperText="0 表示不限制；超過上限會在寫檔前停止"
+              inputProps={{ min: 0, max: 4096, step: 1 }}
+              sx={{ maxWidth: 280 }}
+            />
+
             <Divider />
             <Box>
               <Box sx={{ display: "flex", alignItems: "center", gap: 1, mb: 0.5 }}>
@@ -249,12 +262,12 @@ export default function SettingsDialog({
               </Box>
             ))}
             <Typography variant="caption" color="text.secondary">
-              沒有 7zip 這列時，RAR／xz／zst 與加密 ZIP 都無法處理。
+              沒有 7zip 這列時，7z、RAR、tar.xz 與加密 ZIP 都無法處理；tar.zst 仍由內建引擎支援。
             </Typography>
           </Stack>
         )}
 
-        {IS_WINDOWS && tab === 2 && (
+        {tab === 2 && (
           <Stack spacing={1.5}>
             <Chip
               size="small"
@@ -263,8 +276,52 @@ export default function SettingsDialog({
               sx={{ alignSelf: "flex-start" }}
             />
             <Typography variant="body2" color="text.secondary">
-              只寫 HKCU、動詞前綴 QuickArc.，不碰其他程式的鍵。下面是要寫入的內容，尚未套用。
+              {PLATFORM === "windows"
+                ? "只寫 HKCU、動詞前綴 QuickArc.，不碰其他程式的鍵。安裝後檔案右鍵是「智慧解壓」，資料夾右鍵是「壓縮」。"
+                : PLATFORM === "linux"
+                  ? "建立 XDG desktop entry、Dolphin 服務選單與 Nautilus 指令碼，全部只寫目前使用者目錄。"
+                  : "macOS Finder 整合需要簽章的 Finder Sync 擴充；此按鈕目前會回報尚未支援，不會修改系統。"}
             </Typography>
+            <Box sx={{ display: "flex", gap: 1 }}>
+              <Button
+                size="small"
+                variant="contained"
+                disabled={shellBusy || !SHELL_SUPPORTED}
+                onClick={async () => {
+                  setShellBusy(true);
+                  setError(null);
+                  try {
+                    await api.shellInstall();
+                    setRegInstalled(await api.shellInstalled());
+                  } catch (e) {
+                    setError(String(e));
+                  } finally {
+                    setShellBusy(false);
+                  }
+                }}
+              >
+                {!SHELL_SUPPORTED ? "需要 Finder Sync 擴充" : regInstalled ? "重新安裝" : "安裝到目前使用者"}
+              </Button>
+              <Button
+                size="small"
+                color="error"
+                disabled={shellBusy || !regInstalled}
+                onClick={async () => {
+                  setShellBusy(true);
+                  setError(null);
+                  try {
+                    await api.shellUninstall();
+                    setRegInstalled(await api.shellInstalled());
+                  } catch (e) {
+                    setError(String(e));
+                  } finally {
+                    setShellBusy(false);
+                  }
+                }}
+              >
+                移除整合
+              </Button>
+            </Box>
             <Box
               component="pre"
               sx={{
@@ -283,20 +340,22 @@ export default function SettingsDialog({
             >
               {regText || "; 載入中…"}
             </Box>
-            <Button
-              size="small"
-              onClick={() => {
-                const blob = new Blob([regText], { type: "text/plain" });
-                const a = document.createElement("a");
-                a.href = URL.createObjectURL(blob);
-                a.download = "quickarc-shell.reg";
-                a.click();
-                URL.revokeObjectURL(a.href);
-              }}
-              disabled={!regText}
-            >
-              下載這個 .reg 檔（自己看过再决定是否双击）
-            </Button>
+            {PLATFORM === "windows" && (
+              <Button
+                size="small"
+                onClick={() => {
+                  const blob = new Blob([regText], { type: "text/plain" });
+                  const a = document.createElement("a");
+                  a.href = URL.createObjectURL(blob);
+                  a.download = "quickarc-shell.reg";
+                  a.click();
+                  URL.revokeObjectURL(a.href);
+                }}
+                disabled={!regText}
+              >
+                下載這個 .reg 檔（自己看過再決定是否雙擊）
+              </Button>
+            )}
           </Stack>
         )}
 

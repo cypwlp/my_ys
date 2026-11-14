@@ -2,7 +2,7 @@ import { Box, Button, Chip, IconButton, LinearProgress, Tooltip, Typography } fr
 import CloseIcon from "@mui/icons-material/Close";
 import DeleteSweepOutlinedIcon from "@mui/icons-material/DeleteSweepOutlined";
 import type { Job } from "./types";
-import { humanSize } from "./format";
+import { humanDuration, humanSize } from "./format";
 
 const STATE_LABEL: Record<Job["state"], { text: string; color: "primary" | "success" | "error" | "default" }> = {
   Running: { text: "進行中", color: "primary" },
@@ -11,7 +11,7 @@ const STATE_LABEL: Record<Job["state"], { text: string; color: "primary" | "succ
   Cancelled: { text: "已取消", color: "default" },
 };
 
-const KIND_LABEL: Record<string, string> = { extract: "解壓", compress: "壓縮", test: "測試" };
+const KIND_LABEL: Record<string, string> = { extract: "解壓", compress: "壓縮", test: "測試", edit: "編輯" };
 
 export default function JobsPanel({
   jobs,
@@ -54,6 +54,9 @@ export default function JobsPanel({
       <Box sx={{ display: "flex", flexDirection: "column", gap: 1, maxHeight: 190, overflow: "auto" }}>
         {jobs.map((j) => {
           const s = STATE_LABEL[j.state];
+          const elapsed = Math.max(0.2, (Date.now() - j.startedAt) / 1000);
+          const speed = j.state === "Running" && j.done > 0 ? j.done / elapsed : 0;
+          const eta = speed > 0 && j.total > j.done ? (j.total - j.done) / speed : null;
           return (
             <Box key={j.id} sx={{ display: "flex", alignItems: "center", gap: 1.25 }}>
               <Chip size="small" label={s.text} color={s.color} sx={{ width: 68 }} />
@@ -76,9 +79,18 @@ export default function JobsPanel({
                   color={j.state === "Failed" ? "error" : "primary"}
                   sx={{ height: 5, mt: 0.5, borderRadius: 1 }}
                 />
-                <Typography variant="caption" color="text.secondary" noWrap sx={{ display: "block" }}>
-                  {j.error ?? j.detail}
-                </Typography>
+                <Box sx={{ display: "flex", gap: 1, alignItems: "baseline", minWidth: 0 }}>
+                  <Typography variant="caption" color="text.secondary" noWrap sx={{ flex: 1 }}>
+                    {j.error ?? j.detail}
+                  </Typography>
+                  {j.state === "Running" && j.total > 0 && (
+                    <Typography variant="caption" color="text.secondary" noWrap>
+                      {humanSize(j.done)} / {humanSize(j.total)}
+                      {speed > 0 ? ` · ${humanSize(speed)}/s` : ""}
+                      {eta !== null ? ` · 剩 ${humanDuration(eta)}` : ""}
+                    </Typography>
+                  )}
+                </Box>
               </Box>
               <IconButton
                 size="small"

@@ -14,3 +14,32 @@ node_modules/
 # Python cache
 __pycache__/
 *.pyc
+
+# Local probes and UI verification output
+.7zr-i.txt
+.cp437.*
+.bench/
+.e2e/
+.shots/
+.xcheck/
+.tauri-run.err
+
+# Generated platform icon variants not referenced by the desktop bundle
+/src-tauri/icons/Square*.png
+/src-tauri/icons/StoreLogo.png
+/src-tauri/icons/android/
+/src-tauri/icons/ios/
+
+# Updater signing material
+.tauri/
+/src-tauri/tauri.signing.json
+
+# Fetched 7-Zip runtime (pinned and staged at build time)
+/src-tauri/binaries/7zip/windows/*
+!/src-tauri/binaries/7zip/windows/.gitkeep
+/src-tauri/binaries/7zip/macos/*
+!/src-tauri/binaries/7zip/macos/.gitkeep
+/src-tauri/binaries/7zip/macos-x64/*
+!/src-tauri/binaries/7zip/macos-x64/.gitkeep
+/src-tauri/binaries/7zip/linux/*
+!/src-tauri/binaries/7zip/linux/.gitkeep

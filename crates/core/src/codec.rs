@@ -50,38 +50,105 @@ pub fn wrap_read(fmt: Format, reader: Box<dyn Read + 'static>) -> EngineResult<B
     })
 }
 
+const QUOTA_MARKER: &str = "quickarc-extraction-quota";
+
+struct LimitedWriter<W> {
+    inner: W,
+    limit: u64,
+    written: u64,
+}
+
+impl<W> LimitedWriter<W> {
+    fn new(inner: W, limit: u64) -> Self {
+        Self { inner, limit, written: 0 }
+    }
+
+    fn written(&self) -> u64 {
+        self.written
+    }
+}
+
+impl<W: Write> Write for LimitedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.limit > 0 {
+            let remaining = self.limit.saturating_sub(self.written);
+            if remaining == 0 {
+                return Err(std::io::Error::other(QUOTA_MARKER));
+            }
+            let allowed = buf.len().min(remaining as usize);
+            let n = self.inner.write(&buf[..allowed])?;
+            self.written = self.written.saturating_add(n as u64);
+            if allowed < buf.len() {
+                return Err(std::io::Error::other(QUOTA_MARKER));
+            }
+            Ok(n)
+        } else {
+            let n = self.inner.write(buf)?;
+            self.written = self.written.saturating_add(n as u64);
+            Ok(n)
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn decode_error(error: std::io::Error) -> EngineError {
+    if error.to_string().contains(QUOTA_MARKER) {
+        EngineError::Quota("解壓後內容超過本次上限".into())
+    } else {
+        EngineError::Corrupt(error.to_string())
+    }
+}
+
 /// Decode a whole file into `dest`, streaming through a buffered writer so memory
 /// stays flat regardless of archive size.  Returns the decoded byte count.
 pub fn decode_to_file(from: &Path, dest: &Path, fmt: Format) -> EngineResult<u64> {
+    decode_to_file_limited(from, dest, fmt, 0)
+}
+
+/// Same as `decode_to_file`, but stops before writing more than `max_bytes`.
+pub fn decode_to_file_limited(
+    from: &Path,
+    dest: &Path,
+    fmt: Format,
+    max_bytes: u64,
+) -> EngineResult<u64> {
     let src = BufReader::with_capacity(256 * 1024, File::open(from).map_err(|e| EngineError::Io(e.to_string()))?);
-    let mut out = BufWriter::new(File::create(dest).map_err(|e| EngineError::Io(e.to_string()))?);
-    let written: u64 = match fmt {
+    let file = File::create(dest).map_err(|e| EngineError::Io(e.to_string()))?;
+    let mut out = LimitedWriter::new(BufWriter::new(file), max_bytes);
+    match fmt {
         Format::GZip => {
             let mut d = flate2::read::GzDecoder::new(src);
-            std::io::copy(&mut d, &mut out).map_err(|e| EngineError::Corrupt(e.to_string()))?
+            std::io::copy(&mut d, &mut out).map_err(decode_error)?;
         }
         Format::BZip2 => {
             let mut d = bzip2::read::BzDecoder::new(src);
-            std::io::copy(&mut d, &mut out).map_err(|e| EngineError::Corrupt(e.to_string()))?
+            std::io::copy(&mut d, &mut out).map_err(decode_error)?;
         }
         Format::Xz => {
             // lzma-rs drives the writer itself, so memory stays flat; a truncated
             // stream surfaces as an error instead of a silently short file.
             let mut src = src;
-            lzma_rs::xz_decompress(&mut src, &mut out)
-                .map_err(|e| EngineError::Corrupt(format!("xz 解碼失敗：{}", e)))?;
-            out.flush().map_err(|e| EngineError::Io(e.to_string()))?;
-            std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0)
+            lzma_rs::xz_decompress(&mut src, &mut out).map_err(|e| {
+                let text = e.to_string();
+                if text.contains(QUOTA_MARKER) {
+                    EngineError::Quota("解壓後內容超過本次上限".into())
+                } else {
+                    EngineError::Corrupt(format!("xz 解碼失敗：{text}"))
+                }
+            })?;
         }
         Format::Zstd => {
             let mut decoder = ruzstd::decoding::StreamingDecoder::new(src)
                 .map_err(|e| EngineError::Corrupt(format!("zstd 框架無效：{e:?}")))?;
-            std::io::copy(&mut decoder, &mut out).map_err(|e| EngineError::Corrupt(e.to_string()))?
+            std::io::copy(&mut decoder, &mut out).map_err(decode_error)?;
         }
         other => return Err(EngineError::UnsupportedFormat(other.to_string())),
-    };
+    }
     out.flush().map_err(|e| EngineError::Io(e.to_string()))?;
-    Ok(written)
+    Ok(out.written())
 }
 
 /// Encoder for the layers we can *write* in pure Rust.

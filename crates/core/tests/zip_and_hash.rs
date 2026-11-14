@@ -200,7 +200,7 @@ fn a_job_lifecycle_streams_progress_and_can_be_cancelled_midway() {
 
     let ops = qarc_core::Ops::with_registry(Registry::new(vec![Box::new(TarEngine)]));
     let jobs = Jobs::default();
-    let (id, token) = jobs.begin("extract", "many.tar".into(), "解壓全部".into()).unwrap();
+    let (id, _token) = jobs.begin("extract", "many.tar".into(), "解壓全部".into()).unwrap();
 
     let dest = dir.path().join("out");
     let req = qarc_core::ExtractRequest {

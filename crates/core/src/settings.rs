@@ -28,6 +28,8 @@ pub struct Settings {
     pub repair_names: bool,
     pub open_after_extract: bool,
     pub use_recycle_bin: bool,
+    /// Hard extraction cap in GiB. Zero means unlimited.
+    pub max_extract_gb: u64,
     pub history: Vec<String>,
 }
 
@@ -43,6 +45,7 @@ impl Default for Settings {
             repair_names: true,
             open_after_extract: true,
             use_recycle_bin: true,
+            max_extract_gb: 64,
             history: Vec::new(),
         }
     }
@@ -156,6 +159,7 @@ mod tests {
         s.overwrite = Overwrite::Skip;
         s.repair_names = false;
         s.use_recycle_bin = false;
+        s.max_extract_gb = 12;
         s.save_to(&dir.0).unwrap();
 
         let back = Settings::load_in(&dir.0);
@@ -167,6 +171,7 @@ mod tests {
         assert_eq!(back.overwrite, Overwrite::Skip);
         assert!(!back.repair_names);
         assert!(!back.use_recycle_bin);
+        assert_eq!(back.max_extract_gb, 12);
     }
 
     #[test]
@@ -235,5 +240,6 @@ mod tests {
         assert!(s.repair_names, "legacy Chinese names are repaired by default");
         assert!(s.use_recycle_bin, "delete goes to the bin unless the user says otherwise");
         assert_eq!(s.overwrite, Overwrite::KeepBoth, "never overwrite silently");
+        assert_eq!(s.max_extract_gb, 64);
     }
 }

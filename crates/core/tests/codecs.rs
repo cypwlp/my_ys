@@ -9,7 +9,7 @@ use qarc_core::codec;
 use qarc_core::formats::{self, Format};
 use qarc_core::tar::TarEngine;
 use qarc_core::{Engine, ExtractRequest, Format as Fmt};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 struct Temp(PathBuf);
@@ -237,6 +237,18 @@ fn the_format_table_matches_what_the_pure_rust_layers_can_actually_do() {
         assert!(formats::info(f).readable, "{f} must be readable");
     }
     assert_eq!(Fmt::TarBz2.label(), "tar.bz2");
+}
+
+#[test]
+fn limited_codec_decode_stops_at_the_byte_budget() {
+    let dir = Temp::new("quota");
+    let input = dir.path().join("payload.txt");
+    let archive = dir.path().join("payload.txt.bz2");
+    let output = dir.path().join("payload.out");
+    std::fs::write(&input, vec![b'x'; 200_000]).unwrap();
+    codec::encode_file(&input, &archive, Format::BZip2, 6).unwrap();
+    let error = codec::decode_to_file_limited(&archive, &output, Format::BZip2, 1024).unwrap_err();
+    assert!(matches!(error, qarc_core::EngineError::Quota(_)), "{error}");
 }
 
 #[test]

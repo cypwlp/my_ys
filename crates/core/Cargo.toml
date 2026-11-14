@@ -1,6 +1,6 @@
 [package]
 name = "qarc-core"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 description = "Engine-agnostic archive core for QuickArc (Tauri refactor)"
 
@@ -12,6 +12,7 @@ encoding_rs = "0.8"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tar = "0.4"
 sha2 = "0.10"
+fs2 = "0.4"
 md-5 = "0.10"
 digest = "0.10"
 bzip2 = "0.6"

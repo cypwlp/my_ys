@@ -16,6 +16,16 @@ export default defineConfig({
     outDir: "dist",
     sourcemap: true,
     target: "es2022",
+    chunkSizeWarningLimit: 700,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("node_modules/@tauri-apps")) return "tauri";
+          if (id.includes("node_modules")) return "vendor";
+          return undefined;
+        },
+      },
+    },
   },
   clearScreen: false,
   server: {

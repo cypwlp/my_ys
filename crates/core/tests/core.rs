@@ -5,7 +5,10 @@
 
 use qarc_core::engine::{Engine, EngineError, EngineResult, Op, Registry, with_fallback};
 use qarc_core::formats::{self, Format};
-use qarc_core::models::{ArchiveInfo, CompressOptions, Entry, ExtractRequest, Outcome, Overwrite, Progress};
+use qarc_core::models::{
+    ArchiveInfo, CompressOptions, EditAction, EditRequest, Entry, ExtractRequest, Outcome,
+    Overwrite, Progress,
+};
 use qarc_core::pathguard;
 use qarc_core::repair;
 use qarc_core::sevenzip;
@@ -125,6 +128,32 @@ fn safe_join_resolves_inside_and_rejects_outside() {
     for name in ["../escape.txt", "a/../../escape.txt", "/absolute"] {
         assert!(pathguard::safe_join(root, name).is_err(), "{name} must not resolve");
     }
+}
+
+#[test]
+fn safe_join_blocks_preexisting_symlink_ancestor() {
+    let dir = tempdir("link-ancestor");
+    let root = dir.path().join("root");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let link = root.join("linked");
+
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&outside, &link).is_ok();
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_dir(&outside, &link).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let made = false;
+
+    // Developer Mode or symlink privileges may be unavailable in CI.  The code
+    // path is still exercised on Unix and on Windows runners that permit it.
+    if !made {
+        return;
+    }
+    let result = pathguard::safe_join(&root, "linked/escaped.txt");
+    assert!(matches!(result, Err(pathguard::PathError::Traversal(_))), "{result:?}");
+    assert!(!outside.join("escaped.txt").exists());
 }
 
 #[test]
@@ -336,6 +365,16 @@ fn fallback_replaces_only_engines_that_cannot_do_the_job() {
 }
 
 #[test]
+fn bundled_7zip_is_discovered_when_staged() {
+    let exe = Path::new("src-tauri/binaries/7zip/windows/7z.exe");
+    if !exe.is_file() {
+        return;
+    }
+    let ops = qarc_core::Ops::discover_from(Some(exe.to_path_buf()));
+    assert!(ops.fleet_report().iter().any(|engine| engine.id == "7zip"));
+}
+
+#[test]
 fn registry_orders_by_priority_and_drops_unsupported() {
     let reg = Registry::new(vec![Box::new(TarEngine)]);
     assert_eq!(reg.candidates(Format::Tar, Op::Read).len(), 1);
@@ -385,6 +424,76 @@ fn tar_gz_round_trip_is_byte_exact() {
         std::fs::read(out.join("src").join("docs").join("a.txt")).unwrap(),
         std::fs::read(src.join("docs").join("a.txt")).unwrap()
     );
+}
+
+#[test]
+fn extraction_quota_blocks_before_writing() {
+    let dir = tempdir("quota");
+    let src = write_tree(dir.path());
+    let archive = dir.path().join("quota.tar");
+    TarEngine
+        .create(
+            &CompressOptions { archive: archive.to_string_lossy().into_owned(), sources: vec![src.to_string_lossy().into_owned()], format: Format::Tar, ..Default::default() },
+            &mut |_| {},
+        )
+        .unwrap();
+    let ops = qarc_core::Ops::with_registry(Registry::new(vec![Box::new(TarEngine)]));
+    let out = dir.path().join("blocked");
+    let req = ExtractRequest {
+        archive: archive.to_string_lossy().into_owned(),
+        dest: out.to_string_lossy().into_owned(),
+        max_bytes: 8,
+        ..Default::default()
+    };
+    let plan = ops.plan_extract(&req).unwrap();
+    assert!(plan.limit_exceeded);
+    assert!(plan.total_size > 8);
+    assert!(matches!(ops.extract(&req, &mut |_| {}, None), Err(EngineError::Quota(_))));
+    assert!(!out.exists(), "a quota rejection must happen before the destination is touched");
+}
+
+#[test]
+fn archive_edit_add_delete_and_rename_are_atomic_rewrites() {
+    let dir = tempdir("edit");
+    let src = write_tree(dir.path());
+    let archive = dir.path().join("editable.tar");
+    TarEngine
+        .create(
+            &CompressOptions { archive: archive.to_string_lossy().into_owned(), sources: vec![src.to_string_lossy().into_owned()], format: Format::Tar, ..Default::default() },
+            &mut |_| {},
+        )
+        .unwrap();
+    let ops = qarc_core::Ops::with_registry(Registry::new(vec![Box::new(TarEngine)]));
+    let extra = dir.path().join("added.txt");
+    std::fs::write(&extra, b"added").unwrap();
+
+    let add = EditRequest {
+        archive: archive.to_string_lossy().into_owned(),
+        password: None,
+        action: EditAction::Add { sources: vec![extra.to_string_lossy().into_owned()], prefix: String::new() },
+    };
+    assert!(ops.edit(&add, &mut |_| {}, None).unwrap().ok);
+    assert!(TarEngine.list(&archive, None).unwrap().entries.iter().any(|entry| entry.path == "added.txt"));
+
+    let rename = EditRequest {
+        archive: archive.to_string_lossy().into_owned(),
+        password: None,
+        action: EditAction::Rename { member: "added.txt".into(), new_name: "renamed.txt".into() },
+    };
+    assert!(ops.edit(&rename, &mut |_| {}, None).unwrap().ok);
+    let names = TarEngine.list(&archive, None).unwrap().entries;
+    assert!(names.iter().any(|entry| entry.path == "renamed.txt"));
+    assert!(!names.iter().any(|entry| entry.path == "added.txt"));
+
+    let delete = EditRequest {
+        archive: archive.to_string_lossy().into_owned(),
+        password: None,
+        action: EditAction::Delete { members: vec!["src/readme.md".into()] },
+    };
+    assert!(ops.edit(&delete, &mut |_| {}, None).unwrap().ok);
+    let names = TarEngine.list(&archive, None).unwrap().entries;
+    assert!(!names.iter().any(|entry| entry.path == "src/readme.md"));
+    assert!(names.iter().any(|entry| entry.path == "renamed.txt"));
 }
 
 #[test]

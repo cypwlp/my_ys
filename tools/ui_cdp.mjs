@@ -75,7 +75,17 @@ ws.addEventListener("message", (ev) => {
 await send("Page.enable");
 await send("Runtime.enable");
 await send("Page.navigate", { url });
-await sleep(2500);
+// Vite may reload once after dependency optimisation.  Wait for the toolbar itself
+// instead of relying on a fixed delay, otherwise the first CI-like run races the HMR.
+for (let i = 0; i < 80; i += 1) {
+  try {
+    if (await evaluate(`document.body?.innerText.includes("智慧解壓") === true`)) break;
+  } catch {
+    /* the execution context is replaced during the reload */
+  }
+  await sleep(250);
+}
+await sleep(500);
 
 /** React 19 delegates listeners at the root, so element.click() does not reach the
  *  handler; a bubbling MouseEvent does.  Every click in this harness goes through it. */
@@ -151,6 +161,45 @@ check(
   cancelled.chips.includes("已取消") && !cancelled.chips.includes("完成") && !cancelled.stillRunning,
   JSON.stringify(cancelled),
 );
+// --- archive editing entry points exist ---------------------------------
+await evaluate(`
+  (() => {
+    const row = document.querySelector('tbody tr');
+    if (!row) return false;
+    row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, view: window }));
+    return true;
+  })()
+`);
+await sleep(500);
+const editMenu = await evaluate(`document.body.innerText`);
+check("右鍵選單有加入、改名、刪除", editMenu.includes('重新命名（F2）') && editMenu.includes('刪除選取項目（Del）') && editMenu.includes('加入檔案'),
+  editMenu.slice(-240));
+await evaluate(`
+  (() => {
+    const item = [...document.querySelectorAll('.MuiMenuItem-root')].find(x => x.textContent.includes('重新命名'));
+    item?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+    return !!item;
+  })()
+`);
+await sleep(400);
+const renameDialog = await evaluate(`
+  (() => {
+    const d = document.querySelector('.MuiDialog-root');
+    return { open: !!d, text: d?.innerText ?? '' };
+  })()
+`);
+check("重新命名對話框開啟", renameDialog.open && renameDialog.text.includes('重新命名'), renameDialog.text.slice(0, 100));
+await evaluate(dialogButton("取消"));
+await sleep(300);
+await evaluate(`
+  (() => {
+    const row = document.querySelector('tbody tr');
+    row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true, view: window }));
+    return !!row;
+  })()
+`);
+await sleep(300);
+
 // --- the compress dialog opens, validates, and submits --------------------
 await evaluate(clickByLabel("壓縮"));
 await sleep(700);
@@ -205,6 +254,25 @@ const enginesTab = await evaluate(`
   })()
 `);
 check("引擎分頁列出引擎", /tar-managed|zip-managed/.test(enginesTab ?? ""), (enginesTab ?? "").slice(0, 60));
+
+await evaluate(`
+  (() => {
+    const tab = [...document.querySelectorAll('.MuiTab-root')][0];
+    tab?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
+    return !!tab;
+  })()
+`);
+await sleep(300);
+const settingsFields = await evaluate(`
+  (() => {
+    const text = [...document.querySelectorAll('.MuiDialog-root')].at(-1)?.innerText ?? '';
+    return {
+      hasLimit: text.includes('單次解壓上限'),
+      hasUpdateButton: !!document.querySelector('button[aria-label="檢查更新"]'),
+    };
+  })()
+`);
+check("設定含解壓上限且工具列可檢查更新", settingsFields.hasLimit && settingsFields.hasUpdateButton, JSON.stringify(settingsFields));
 
 const shot = await send("Page.captureScreenshot", { format: "png" });
 writeFileSync(out, Buffer.from(shot.data, "base64"));

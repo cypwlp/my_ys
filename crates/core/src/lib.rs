@@ -9,6 +9,7 @@ pub mod browse;
 pub mod cancel;
 pub mod codec;
 pub mod codec_engine;
+pub mod edit;
 pub mod engine;
 pub mod formats;
 pub mod human;
@@ -25,7 +26,10 @@ pub mod zip_engine;
 
 pub use engine::{Engine, EngineError, EngineResult, Op, Registry};
 pub use formats::Format;
-pub use models::{ArchiveInfo, CompressOptions, Entry, ExtractRequest, Outcome, Overwrite, Progress};
+pub use models::{
+    ArchiveInfo, CompressOptions, EditAction, EditRequest, Entry, ExtractRequest, ExtractionPlan,
+    Outcome, Overwrite, Progress,
+};
 pub use browse::{children, open_nested, scratch_dir};
 pub use cancel::{Cancel, CancelToken};
 pub use codec_engine::CodecEngine;

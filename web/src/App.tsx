@@ -11,6 +11,7 @@ import {
   DialogTitle,
   Divider,
   IconButton,
+  LinearProgress,
   Link,
   Menu,
   MenuItem,
@@ -39,6 +40,11 @@ import {
   FolderZipOutlined,
   LockOutlined,
   WarningAmber,
+  History,
+  SystemUpdateAltOutlined,
+  Add,
+  Edit,
+  DeleteOutline,
 } from "@mui/icons-material";
 import { api, defaultSettings, inTauri, mockArchive } from "./api";
 import { childrenOf } from "./browse";
@@ -46,7 +52,8 @@ import { humanRatio, humanSize, humanTime } from "./format";
 import CompressDialog from "./CompressDialog";
 import JobsPanel from "./JobsPanel";
 import SettingsDialog from "./SettingsDialog";
-import type { ArchiveInfo, Entry, Job, Settings } from "./types";
+import { checkForUpdate, installAvailableUpdate, type UpdateInfo } from "./update";
+import type { ArchiveInfo, EditAction, Entry, ExtractionPlan, Job, Settings } from "./types";
 
 type SortKey = "name" | "size" | "packed" | "ratio" | "mtime" | "attrs";
 
@@ -60,6 +67,8 @@ const COLUMNS: { key: SortKey; label: string; width: number; align: "left" | "ri
 ];
 
 const INNER_ARCHIVE = /\.(zip|7z|tar|gz|bz2|xz|zst|tgz|rar|jar|apk|cab|iso)$/i;
+const EDITABLE_FORMATS = new Set(["SevenZip", "Zip", "Tar", "TarGz", "TarBz2", "TarZst"]);
+const PREVIEW_BLOCKED = /\.(exe|com|bat|cmd|ps1|msi|scr|lnk|vbs|js|jse|wsf|hta|sh|app|dmg|pkg|jar|html?|svg|xml)$/i;
 
 /** One level of navigation.  Folders are pure state; an inner archive carries its
  *  own source because the Rust side materialises it into a scratch file. */
@@ -106,10 +115,41 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [extractTo, setExtractTo] = useState<{ resolve: (dir: string | null) => void } | null>(null);
   const [dirInput, setDirInput] = useState("");
+  const [recentMenu, setRecentMenu] = useState<HTMLElement | null>(null);
+  const [dropSources, setDropSources] = useState<string[]>([]);
+  const [extractWarning, setExtractWarning] = useState<{ plan: ExtractionPlan; resolve: (ok: boolean) => void } | null>(null);
+  const [renameTarget, setRenameTarget] = useState<Entry | null>(null);
+  const [renameInput, setRenameInput] = useState("");
+  const [deletePaths, setDeletePaths] = useState<string[] | null>(null);
+  const [availableUpdate, setAvailableUpdate] = useState<UpdateInfo | null>(null);
+  const [showUpdate, setShowUpdate] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [updatePercent, setUpdatePercent] = useState<number | null>(null);
+  const [updatePhase, setUpdatePhase] = useState("");
+  const [updateError, setUpdateError] = useState<string | null>(null);
   const lastIndex = useRef(-1);
   const pollTimer = useRef<number | null>(null);
+  /** In-memory only: never persisted to settings or the recent-file list. */
+  const passwords = useRef(new Map<string, string>());
+  /** Extraction destinations waiting for their job's terminal event. */
+  const revealTargets = useRef(new Map<number, string>());
+  const editRefreshTargets = useRef(new Map<number, string>());
+  const openPathRef = useRef<(path: string, password?: string) => Promise<boolean>>(async () => false);
 
   const current = levels[levels.length - 1];
+
+  const requestPassword = useCallback(
+    () => new Promise<string | null>((resolve) => {
+      setPwInput("");
+      setAskPw({ resolve });
+    }),
+    [],
+  );
+
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent("quickarc-settings", { detail: settings }));
+  }, [settings.theme, settings.skin]);
 
   useEffect(() => {
     void api.settings().then(setSettings);
@@ -123,17 +163,87 @@ export default function App() {
       .catch((e) => setEngineChip(`引擎錯誤：${e}`));
   }, []);
 
+  useEffect(() => {
+    if (!inTauri) return;
+    void checkForUpdate()
+      .then((update) => {
+        if (update) setAvailableUpdate(update);
+      })
+      .catch(() => {
+        // Startup checks stay quiet; the manual action reports failures.
+      });
+  }, []);
+
+  const checkNow = async () => {
+    if (!inTauri) {
+      setNotice("瀏覽器預覽不支援更新檢查");
+      return;
+    }
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    try {
+      const update = await checkForUpdate();
+      if (update) {
+        setAvailableUpdate(update);
+        setShowUpdate(true);
+      } else {
+        setAvailableUpdate(null);
+        setShowUpdate(false);
+        setNotice("目前已是最新版本");
+      }
+    } catch (e) {
+      setNotice(`更新檢查失敗：${e}`);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const installUpdate = async () => {
+    setUpdateBusy(true);
+    setUpdateError(null);
+    setUpdatePercent(null);
+    setUpdatePhase("準備中");
+    try {
+      await installAvailableUpdate((percent, phase) => {
+        setUpdatePercent(percent);
+        setUpdatePhase(phase);
+      });
+    } catch (e) {
+      setUpdateBusy(false);
+      setUpdateError(String(e));
+    }
+  };
+
   /** Jobs are polled, not pushed: a blocking command cannot report progress and a
    *  flood of per-file events would stall the webview on a 100k-entry archive. */
   const poll = useCallback(async () => {
     const snap = await api.snapshot();
     setJobs(snap.jobs);
     for (const event of snap.events) {
-      if (event.state === "Done") setNotice(`${event.label} 完成 · ${event.items} 項 · ${humanSize(event.bytes)}${event.blocked ? ` · 阻擋 ${event.blocked}` : ""}`);
-      if (event.state === "Failed") setNotice(`${event.label} 失敗：${event.error ?? "未知錯誤"}`);
+      const reveal = revealTargets.current.get(event.id);
+      const refresh = editRefreshTargets.current.get(event.id);
+      if (event.state === "Done") {
+        setNotice(`${event.label} 完成 · ${event.items} 項 · ${humanSize(event.bytes)}${event.blocked ? ` · 阻擋 ${event.blocked}` : ""}`);
+        revealTargets.current.delete(event.id);
+        editRefreshTargets.current.delete(event.id);
+        if (refresh) {
+          void openPathRef.current(refresh, passwords.current.get(refresh)).then((ok) => {
+            if (ok) setNotice("壓縮包已更新");
+          });
+        } else if (reveal && settings.openAfterExtract) {
+          void api.revealPath(reveal).catch((e) => setNotice(`完成，但無法開啟目標資料夾：${e}`));
+        }
+      } else if (event.state === "Failed") {
+        revealTargets.current.delete(event.id);
+        editRefreshTargets.current.delete(event.id);
+        setNotice(`${event.label} 失敗：${event.error ?? "未知錯誤"}`);
+      } else if (event.state === "Cancelled") {
+        revealTargets.current.delete(event.id);
+        editRefreshTargets.current.delete(event.id);
+      }
     }
     return snap.busy;
-  }, []);
+  }, [settings.openAfterExtract]);
 
   useEffect(() => {
     if (pollTimer.current !== null) {
@@ -160,27 +270,40 @@ export default function App() {
   const openPath = useCallback(async (path: string, password?: string): Promise<boolean> => {
     try {
       const loaded = await api.open(path, password);
+      if (password) passwords.current.set(loaded.path, password);
+      else passwords.current.delete(loaded.path);
       setInfo(loaded);
       setLevels([{ label: baseName(loaded.path), source: path, prefix: "" }]);
       setSearch("");
       setSelected([]);
       setNotice(null);
+      setSettings((current) => ({
+        ...current,
+        history: [path, ...current.history.filter((p) => p.toLowerCase() !== path.toLowerCase())].slice(0, 12),
+      }));
       return true;
     } catch (e) {
       const text = String(e);
       if (/密碼/.test(text) && password === undefined) {
-        const given = await new Promise<string | null>((resolve) => setAskPw({ resolve }));
+        const given = await requestPassword();
         return given ? openPath(path, given) : false;
       }
       setNotice(`開啟失敗：${text}`);
       return false;
     }
-  }, []);
+  }, [requestPassword]);
+  openPathRef.current = openPath;
 
-  /** The Explorer verb or "open with" handed us a path before the page existed. */
+  /** The Explorer verb or "open with" handed us a request before the page existed. */
   useEffect(() => {
-    void api.startupPath().then((p) => {
-      if (p) void openPath(p);
+    void api.startupRequest().then((request) => {
+      if (!request) return;
+      if (request.action === "compress") {
+        setDropSources([request.path]);
+        setShowCompress(true);
+      } else {
+        void openPath(request.path);
+      }
     });
   }, [openPath]);
 
@@ -190,7 +313,16 @@ export default function App() {
     (async () => {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
       stop = await getCurrentWindow().onDragDropEvent((event) => {
-        if (event.payload.type === "drop" && event.payload.paths.length > 0) void openPath(event.payload.paths[0]);
+        if (event.payload.type !== "drop" || event.payload.paths.length === 0) return;
+        const paths = event.payload.paths;
+        if (paths.length === 1 && INNER_ARCHIVE.test(paths[0])) {
+          void openPath(paths[0]);
+          return;
+        }
+        // Dropping arbitrary files/folders is a compression gesture, not an attempt
+        // to parse the first one as an archive.
+        setDropSources(paths);
+        setShowCompress(true);
       });
     })();
     return () => stop?.();
@@ -250,11 +382,31 @@ export default function App() {
         return;
       }
       if (!INNER_ARCHIVE.test(e.name)) {
-        setNotice(`雙擊只能進入資料夾或內層壓縮包；${e.name} 請先解壓`);
+        if (PREVIEW_BLOCKED.test(e.name)) {
+          setNotice(`為了安全，不自動開啟可執行或主動內容檔案：${e.name}`);
+          return;
+        }
+        try {
+          setNotice(`正在準備預覽：${e.name}`);
+          const path = await api.previewMember(info.path, e.path, passwords.current.get(info.path));
+          await api.openFile(path);
+          setNotice(`已用系統預設程式開啟：${e.name}`);
+        } catch (err) {
+          setNotice(`預覽失敗：${err}`);
+        }
         return;
       }
       try {
-        const loaded = await api.openMember(current.source, e.path);
+        let loaded: ArchiveInfo;
+        try {
+          loaded = await api.openMember(current.source, e.path, passwords.current.get(current.source));
+        } catch (err) {
+          if (!/密碼/.test(String(err))) throw err;
+          const given = await requestPassword();
+          if (!given) return;
+          loaded = await api.openMember(current.source, e.path, given);
+          passwords.current.set(loaded.path, given);
+        }
         setInfo(loaded);
         setLevels((ls) => [...ls, { label: e.name, source: loaded.path, prefix: "" }]);
         setSelected([]);
@@ -262,7 +414,7 @@ export default function App() {
         setNotice(`內層開啟失敗：${err}`);
       }
     },
-    [current, info],
+    [current, info, requestPassword],
   );
 
   const jumpTo = (index: number) => {
@@ -273,7 +425,7 @@ export default function App() {
     setSelected([]);
     if (crossedArchive) {
       void api
-        .open(target.source)
+        .open(target.source, passwords.current.get(target.source))
         .then((loaded) => setInfo(loaded))
         .catch((e) => setNotice(`回到上層失敗：${e}`));
     }
@@ -283,14 +435,33 @@ export default function App() {
     async (dest: string, members: string[], testOnly = false) => {
       if (!info) return;
       try {
-        await api.startExtract({
+        const request = {
           archive: info.path,
           dest,
           members,
+          password: passwords.current.get(info.path),
           overwrite: settings.overwrite,
           repairNames: settings.repairNames,
           testOnly,
-        });
+          maxBytes: settings.maxExtractGb * 1024 ** 3,
+        };
+        if (!testOnly) {
+          const plan = await api.planExtract(request);
+          if (plan.limitExceeded) {
+            setNotice(`已阻止解壓：內容 ${humanSize(plan.totalSize)}，超過 ${settings.maxExtractGb} GB 上限`);
+            return;
+          }
+          if (plan.diskShortfall > 0) {
+            setNotice(`已阻止解壓：磁碟可用空間仍不足 ${humanSize(plan.diskShortfall)}`);
+            return;
+          }
+          if (plan.warnings.length > 0) {
+            const proceed = await new Promise<boolean>((resolve) => setExtractWarning({ plan, resolve }));
+            if (!proceed) return;
+          }
+        }
+        const id = await api.startExtract(request);
+        if (!testOnly) revealTargets.current.set(id, dest);
         // One poll right away.  The interval only starts once a Running job is in
         // state, and a fast job can finish before anything asks for it.
         await poll();
@@ -301,6 +472,70 @@ export default function App() {
     },
     [info, poll, settings],
   );
+
+  const runEdit = useCallback(
+    async (action: EditAction, label: string) => {
+      if (!info) return;
+      if (levels.length > 1) {
+        setNotice("內層壓縮包不能直接編輯；請先解壓後再開啟，避免改到暫存副本而沒有更新外層檔案");
+        return;
+      }
+      if (!EDITABLE_FORMATS.has(info.format)) {
+        setNotice(`${info.format} 不支援直接編輯；請先解壓後重新建立壓縮包`);
+        return;
+      }
+      try {
+        const id = await api.startEdit({
+          archive: info.path,
+          password: passwords.current.get(info.path),
+          action,
+        });
+        editRefreshTargets.current.set(id, current?.source ?? info.path);
+        await poll();
+        setNotice(`已送進工作佇列：${label}`);
+      } catch (e) {
+        setNotice(`無法開始編輯：${e}`);
+      }
+    },
+    [current?.source, info, levels.length, poll],
+  );
+
+  const addToArchive = useCallback(
+    async (directory: boolean) => {
+      if (!info) return;
+      if (!inTauri) {
+        setNotice("瀏覽器預覽不支援修改壓縮包");
+        return;
+      }
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const picked = await open({
+        directory,
+        multiple: true,
+        title: directory ? "加入資料夾" : "加入檔案",
+      });
+      if (!picked) return;
+      const sources = Array.isArray(picked) ? picked : [picked];
+      await runEdit({ kind: "add", sources, prefix: current?.prefix ?? "" }, directory ? "加入資料夾" : "加入檔案");
+    },
+    [current?.prefix, info, runEdit],
+  );
+
+  const confirmDelete = async () => {
+    const paths = deletePaths;
+    setDeletePaths(null);
+    if (paths && paths.length > 0) {
+      await runEdit({ kind: "delete", members: paths }, `刪除 ${paths.length} 項`);
+    }
+  };
+
+  const confirmRename = async () => {
+    const target = renameTarget;
+    const next = renameInput.trim();
+    setRenameTarget(null);
+    if (target && next && next !== target.name) {
+      await runEdit({ kind: "rename", member: target.path, newName: next }, "重新命名");
+    }
+  };
 
   const smartExtract = useCallback(async () => {
     if (!info) return;
@@ -354,7 +589,15 @@ export default function App() {
         e.preventDefault();
         jumpTo(levels.length - 2);
       } else if (!typing && e.key === "Delete") {
-        setSelected([]);
+        if (selected.length > 0) setDeletePaths(selected);
+        else setSelected([]);
+      } else if (!typing && e.key === "F2" && selected.length === 1) {
+        e.preventDefault();
+        const row = view.find((entry) => entry.path === selected[0]);
+        if (row) {
+          setRenameTarget(row);
+          setRenameInput(row.name);
+        }
       } else if (!typing && (e.ctrlKey || e.metaKey)) {
         const k = e.key.toLowerCase();
         if (k === "o") {
@@ -378,7 +621,7 @@ export default function App() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [levels, sorted, current, info]);
+  }, [levels, sorted, current, info, selected, view]);
 
   const clickRow = (e: React.MouseEvent, path: string, index: number) => {
     if (e.shiftKey && lastIndex.current >= 0) {
@@ -393,12 +636,27 @@ export default function App() {
     }
   };
 
+  const compressInitialSources = useMemo(
+    () => dropSources.length > 0
+      ? dropSources
+      : selected.length > 0
+        ? selected
+        : current?.prefix
+          ? [current.prefix]
+          : [],
+    [current?.prefix, dropSources, selected],
+  );
+
   const suggestedArchive = useMemo(() => {
-    if (!info) return "";
+    if (!info) {
+      const first = dropSources[0];
+      if (!first) return "";
+      return `${first.replace(/[^/\\]+$/, "")}${baseName(first).replace(/\.[^.]+$/, "")}.7z`;
+    }
     const folder = current?.prefix.replace(/\/$/, "") ?? "";
     const stem = folder ? folder.split("/").slice(-1)[0] : baseName(info.path).replace(/\.[^.]+$/, "");
     return `${info.path.replace(/[^/\\]+$/, "")}${stem}.7z`;
-  }, [current, info]);
+  }, [current, dropSources, info]);
 
   return (
     <Box sx={{ height: "100vh", display: "flex", flexDirection: "column" }}>
@@ -409,6 +667,41 @@ export default function App() {
               開啟
             </Button>
           </Tooltip>
+          <Tooltip title="最近開啟">
+            <span>
+              <IconButton
+                size="small"
+                aria-label="最近開啟"
+                disabled={settings.history.length === 0}
+                onClick={(e) => setRecentMenu(e.currentTarget)}
+              >
+                <History fontSize="small" />
+              </IconButton>
+            </span>
+          </Tooltip>
+          <Menu
+            anchorEl={recentMenu}
+            open={!!recentMenu}
+            onClose={() => setRecentMenu(null)}
+            slotProps={{ paper: { sx: { minWidth: 420, maxWidth: 620 } } }}
+          >
+            {settings.history.map((path) => (
+              <MenuItem
+                key={path}
+                onClick={() => {
+                  setRecentMenu(null);
+                  void openPath(path);
+                }}
+              >
+                <Box sx={{ minWidth: 0 }}>
+                  <Typography variant="body2" noWrap>{baseName(path)}</Typography>
+                  <Typography variant="caption" color="text.secondary" noWrap sx={{ display: "block" }}>
+                    {path}
+                  </Typography>
+                </Box>
+              </MenuItem>
+            ))}
+          </Menu>
           <Tooltip title="智慧解壓 (Ctrl+E)">
             <span>
               <Button size="small" variant="contained" startIcon={<DownloadOutlined />} disabled={!info} onClick={() => void smartExtract()}>
@@ -420,6 +713,18 @@ export default function App() {
             <span>
               <Button size="small" startIcon={<UploadOutlined />} disabled={!info} onClick={() => setShowCompress(true)}>
                 壓縮
+              </Button>
+            </span>
+          </Tooltip>
+          <Tooltip title={levels.length > 1 ? "內層壓縮包請先解壓再編輯" : "加入檔案到目前資料夾"}>
+            <span>
+              <Button
+                size="small"
+                startIcon={<Add />}
+                disabled={!info || levels.length > 1 || !EDITABLE_FORMATS.has(info.format)}
+                onClick={() => void addToArchive(false)}
+              >
+                加入
               </Button>
             </span>
           </Tooltip>
@@ -452,7 +757,24 @@ export default function App() {
             sx={{ width: 240 }}
             InputProps={{ startAdornment: <Box sx={{ mr: 1, display: "flex" }}><Search fontSize="small" sx={{ color: "text.secondary" }} /></Box> }}
           />
+          {availableUpdate && (
+            <Chip
+              size="small"
+              color="warning"
+              variant="filled"
+              icon={<SystemUpdateAltOutlined />}
+              label={`更新 v${availableUpdate.version}`}
+              onClick={() => setShowUpdate(true)}
+            />
+          )}
           <Chip size="small" label={engineChip} color="primary" variant="outlined" />
+          <Tooltip title={checkingUpdate ? "檢查更新中…" : "檢查更新"}>
+            <span>
+              <IconButton size="small" aria-label="檢查更新" disabled={checkingUpdate} onClick={() => void checkNow()}>
+                <SystemUpdateAltOutlined fontSize="small" />
+              </IconButton>
+            </span>
+          </Tooltip>
           <Tooltip title="解壓到指定目錄 (Ctrl+Shift+E)">
             <span>
               <Chip size="small" label={info ? `${info.format} · ${info.engine}` : "未開啟"} variant="outlined" onClick={() => void pickDir()} />
@@ -521,9 +843,21 @@ export default function App() {
                   key={e.path}
                   className={e.unsafePath ? "unsafe" : undefined}
                   selected={selected.includes(e.path)}
+                  aria-selected={selected.includes(e.path)}
+                  aria-label={`${e.isDir ? "資料夾" : "檔案"} ${e.name}${e.unsafePath ? "，越界路徑已阻擋" : ""}`}
+                  tabIndex={0}
                   hover
                   onClick={(ev) => clickRow(ev, e.path, i)}
                   onDoubleClick={() => void enter(e)}
+                  onKeyDown={(ev) => {
+                    if (ev.key === "Enter") {
+                      ev.preventDefault();
+                      void enter(e);
+                    } else if (ev.key === " ") {
+                      ev.preventDefault();
+                      clickRow(ev as unknown as React.MouseEvent, e.path, i);
+                    }
+                  }}
                   onContextMenu={(ev) => {
                     ev.preventDefault();
                     if (!selected.includes(e.path)) setSelected([e.path]);
@@ -596,6 +930,35 @@ export default function App() {
         >
           解壓選取項目到壓縮包所在資料夾
         </MenuItem>
+        <MenuItem disabled={levels.length > 1} onClick={() => { setMenu(null); void addToArchive(false); }}>
+          加入檔案…
+        </MenuItem>
+        <MenuItem disabled={levels.length > 1} onClick={() => { setMenu(null); void addToArchive(true); }}>
+          加入資料夾…
+        </MenuItem>
+        <MenuItem
+          disabled={levels.length > 1 || (menu?.paths.length ?? 0) !== 1}
+          onClick={() => {
+            const row = view.find((entry) => entry.path === menu?.paths[0]);
+            setMenu(null);
+            if (row) {
+              setRenameTarget(row);
+              setRenameInput(row.name);
+            }
+          }}
+        >
+          重新命名（F2）
+        </MenuItem>
+        <MenuItem
+          disabled={levels.length > 1 || (menu?.paths.length ?? 0) === 0}
+          onClick={() => {
+            const paths = menu?.paths ?? [];
+            setMenu(null);
+            if (paths.length > 0) setDeletePaths(paths);
+          }}
+        >
+          刪除選取項目（Del）
+        </MenuItem>
         <Divider />
         <MenuItem onClick={() => void copyPaths()}>複製完整路徑（{menu?.paths.length ?? 0} 條）</MenuItem>
         <MenuItem
@@ -614,12 +977,16 @@ export default function App() {
 
       <CompressDialog
         open={showCompress}
-        onClose={() => setShowCompress(false)}
+        onClose={() => {
+          setShowCompress(false);
+          setDropSources([]);
+        }}
         settings={settings}
         suggestedArchive={suggestedArchive}
-        initialSources={selected.length > 0 ? selected : current?.prefix ? [current.prefix] : []}
+        initialSources={compressInitialSources}
         onStart={(opts) => {
           setShowCompress(false);
+          setDropSources([]);
           void api
             .startCompress(opts)
             .then(() => poll())
@@ -657,6 +1024,40 @@ export default function App() {
         </DialogActions>
       </Dialog>
 
+      <Dialog
+        open={!!extractWarning}
+        onClose={() => {
+          extractWarning?.resolve(false);
+          setExtractWarning(null);
+        }}
+        maxWidth="sm"
+        fullWidth
+      >
+        <DialogTitle>解壓前確認</DialogTitle>
+        <DialogContent>
+          <Typography variant="body2">
+            選取 {extractWarning?.plan.selectedItems ?? 0} 項，預計寫入 {humanSize(extractWarning?.plan.totalSize ?? 0)}。
+          </Typography>
+          <Box component="ul" sx={{ mt: 1.5, mb: 0, pl: 2.5 }}>
+            {extractWarning?.plan.warnings.map((warning) => (
+              <Typography key={warning} component="li" variant="body2" color="warning.main" sx={{ mb: 0.75 }}>
+                {warning}
+              </Typography>
+            ))}
+          </Box>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => { extractWarning?.resolve(false); setExtractWarning(null); }}>取消</Button>
+          <Button
+            color="warning"
+            variant="contained"
+            onClick={() => { extractWarning?.resolve(true); setExtractWarning(null); }}
+          >
+            仍然解壓
+          </Button>
+        </DialogActions>
+      </Dialog>
+
       <Dialog open={!!extractTo} onClose={() => { extractTo?.resolve(null); setExtractTo(null); }}>
         <DialogTitle>解壓到指定目錄</DialogTitle>
         <DialogContent>
@@ -673,6 +1074,108 @@ export default function App() {
           <Button onClick={() => { extractTo?.resolve(null); setExtractTo(null); }}>取消</Button>
           <Button variant="contained" disabled={!dirInput.trim()} onClick={() => { extractTo?.resolve(dirInput.trim()); setExtractTo(null); }}>
             解壓
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog open={!!renameTarget} onClose={() => setRenameTarget(null)} maxWidth="xs" fullWidth>
+        <DialogTitle>重新命名</DialogTitle>
+        <DialogContent>
+          <TextField
+            autoFocus
+            fullWidth
+            label="新名稱"
+            value={renameInput}
+            onChange={(e) => setRenameInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void confirmRename();
+            }}
+            helperText="只能修改目前層級的名稱，不能包含 / 或 \"
+          />
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setRenameTarget(null)}>取消</Button>
+          <Button
+            variant="contained"
+            startIcon={<Edit />}
+            disabled={!renameInput.trim() || renameInput.trim() === renameTarget?.name}
+            onClick={() => void confirmRename()}
+          >
+            重新命名
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog open={!!deletePaths} onClose={() => setDeletePaths(null)} maxWidth="sm" fullWidth>
+        <DialogTitle>刪除壓縮包內項目？</DialogTitle>
+        <DialogContent>
+          <Typography variant="body2" color="text.secondary">
+            會先建立完整替代壓縮包，驗證成功後才替換原檔。以下 {deletePaths?.length ?? 0} 項將被移除：
+          </Typography>
+          <Box sx={{ mt: 1.5, maxHeight: 220, overflow: "auto", border: 1, borderColor: "divider", borderRadius: 1, p: 1 }}>
+            {deletePaths?.map((path) => (
+              <Typography key={path} variant="body2" noWrap>{path}</Typography>
+            ))}
+          </Box>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setDeletePaths(null)}>取消</Button>
+          <Button color="error" variant="contained" startIcon={<DeleteOutline />} onClick={() => void confirmDelete()}>
+            刪除
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog open={showUpdate} onClose={() => !updateBusy && setShowUpdate(false)} maxWidth="sm" fullWidth>
+        <DialogTitle>發現新版本</DialogTitle>
+        <DialogContent>
+          <Typography variant="body2" color="text.secondary">
+            {availableUpdate?.currentVersion ?? "目前版本"} → {availableUpdate?.version ?? "新版本"}
+          </Typography>
+          {availableUpdate?.date && (
+            <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 0.5 }}>
+              {humanTime(Math.floor(new Date(availableUpdate.date).getTime() / 1000))}
+            </Typography>
+          )}
+          <Box
+            component="pre"
+            sx={{
+              mt: 1.5,
+              p: 1.25,
+              maxHeight: 240,
+              overflow: "auto",
+              whiteSpace: "pre-wrap",
+              fontFamily: "inherit",
+              fontSize: 13,
+              border: 1,
+              borderColor: "divider",
+              borderRadius: 1,
+              bgcolor: "background.default",
+            }}
+          >
+            {availableUpdate?.body?.trim() || "此版本包含功能與穩定性更新。"}
+          </Box>
+          {updateBusy && (
+            <Box sx={{ mt: 2 }}>
+              <LinearProgress
+                variant={updatePercent === null ? "indeterminate" : "determinate"}
+                value={updatePercent ?? 0}
+              />
+              <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 0.75 }}>
+                {updatePhase}{updatePercent !== null ? ` · ${Math.round(updatePercent)}%` : ""}
+              </Typography>
+            </Box>
+          )}
+          {updateError && (
+            <Typography color="error" variant="body2" sx={{ mt: 1.5 }}>
+              更新失敗：{updateError}
+            </Typography>
+          )}
+        </DialogContent>
+        <DialogActions>
+          <Button disabled={updateBusy} onClick={() => setShowUpdate(false)}>稍後</Button>
+          <Button variant="contained" disabled={updateBusy || !availableUpdate} onClick={() => void installUpdate()}>
+            {updateBusy ? "更新中…" : "下載並安裝"}
           </Button>
         </DialogActions>
       </Dialog>

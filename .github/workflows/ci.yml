@@ -46,3 +46,7 @@ jobs:
         run: cargo test --workspace
       - name: TypeScript check
         run: npm --prefix web run typecheck
+      - name: Tauri shell compile check
+        run: cargo check --manifest-path src-tauri/Cargo.toml
+      - name: Python tooling check
+        run: python -m py_compile tools/fetch_7zip.py tools/make_latest_json.py tools/sign_nested.py

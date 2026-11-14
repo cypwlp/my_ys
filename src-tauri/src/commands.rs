@@ -5,8 +5,8 @@
 //! holds the IPC thread, so the UI could neither show progress nor cancel.
 
 use qarc_core::{
-    ArchiveInfo, CancelToken, CompressOptions, EngineReport, ExtractRequest, Job, JobState, Jobs,
-    Ops, Outcome, Settings,
+    ArchiveInfo, CancelToken, CompressOptions, EditAction, EditRequest, EngineReport, ExtractRequest,
+    ExtractionPlan, Job, JobState, Jobs, Ops, Outcome, Settings,
 };
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -18,7 +18,15 @@ pub struct Shared {
     pub settings: Mutex<Settings>,
     /// Set from the command line: this is what the Explorer verbs and
     /// "open with" hand us, and the page does not exist yet when main runs.
-    pub startup_path: Mutex<Option<String>>,
+    pub startup: Mutex<Option<StartupRequest>>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupRequest {
+    pub path: String,
+    /// "open", "extract" or "compress".
+    pub action: String,
 }
 
 #[derive(serde::Serialize)]
@@ -83,10 +91,10 @@ fn settle(result: qarc_core::EngineResult<Outcome>) -> Outcome {
     })
 }
 
-/// One-shot: the UI asks once at mount and gets the path, if any.
+/// One-shot: the UI asks once at mount and gets the requested action, if any.
 #[tauri::command]
-pub fn take_startup_path(shared: State<'_, Shared>) -> Option<String> {
-    shared.startup_path.lock().ok().and_then(|mut p| p.take())
+pub fn take_startup_request(shared: State<'_, Shared>) -> Option<StartupRequest> {
+    shared.startup.lock().ok().and_then(|mut request| request.take())
 }
 
 #[tauri::command]
@@ -124,6 +132,59 @@ pub fn open_member(
     })
 }
 
+/// Extract one ordinary member into a scratch folder and return the real path so
+/// the UI can hand it to the system's default application.  Executable/script
+/// extensions are rejected by the frontend before this command is called.
+#[tauri::command]
+pub fn preview_member(
+    archive: String,
+    member: String,
+    password: Option<String>,
+    shared: State<'_, Shared>,
+) -> Result<String, String> {
+    let source = Path::new(&archive);
+    let base = qarc_core::scratch_dir(source);
+    let dest = base.join(format!(
+        "preview-{:016x}",
+        qarc_core::human::simple_hash(&member)
+    ));
+    let _ = std::fs::remove_dir_all(&dest);
+    std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+    let req = ExtractRequest {
+        archive,
+        dest: dest.to_string_lossy().into_owned(),
+        members: vec![member.clone()],
+        password,
+        overwrite: qarc_core::Overwrite::Always,
+        repair_names: true,
+        test_only: false,
+        max_bytes: 0,
+    };
+    let outcome = shared
+        .ops
+        .extract(&req, &mut |_| {}, None)
+        .map_err(|e| e.to_string())?;
+    if outcome.cancelled {
+        return Err("預覽已取消".into());
+    }
+    if !outcome.ok {
+        return Err(outcome.errors.join("；"));
+    }
+    if !outcome.blocked.is_empty() {
+        return Err(outcome.blocked.join("；"));
+    }
+    let target = qarc_core::pathguard::safe_join(&dest, &member).map_err(|e| e.to_string())?;
+    if !target.is_file() {
+        return Err(format!("找不到預覽檔案：{member}"));
+    }
+    Ok(target.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub fn plan_extract(req: ExtractRequest, shared: State<'_, Shared>) -> Result<ExtractionPlan, String> {
+    shared.ops.plan_extract(&req).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn start_extract(app: AppHandle, req: ExtractRequest) -> Result<u64, String> {
     let detail = if req.test_only {
@@ -143,6 +204,26 @@ pub fn start_extract(app: AppHandle, req: ExtractRequest) -> Result<u64, String>
         move |ops, id, token| {
             let report = &mut |p| jobs.report(id, &p);
             settle(ops.extract(&req, report, Some(&token)))
+        },
+    )
+}
+
+#[tauri::command]
+pub fn start_edit(app: AppHandle, req: EditRequest) -> Result<u64, String> {
+    let detail = match &req.action {
+        EditAction::Add { .. } => "加入項目",
+        EditAction::Delete { .. } => "刪除項目",
+        EditAction::Rename { .. } => "重新命名",
+    };
+    let jobs = app.state::<Shared>().jobs.clone();
+    spawn_job(
+        &app,
+        "edit",
+        base_name(&req.archive),
+        detail.into(),
+        move |ops, id, token| {
+            let report = &mut |p| jobs.report(id, &p);
+            settle(ops.edit(&req, report, Some(&token)))
         },
     )
 }
@@ -234,6 +315,85 @@ pub fn shell_is_installed() -> bool {
 }
 
 #[tauri::command]
+pub fn shell_install() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    crate::shell::install(&exe.to_string_lossy())
+}
+
+#[tauri::command]
+pub fn shell_uninstall() -> Result<(), String> {
+    crate::shell::uninstall()
+}
+
+
+#[tauri::command]
 pub fn recycle_paths(paths: Vec<String>) -> Result<(), String> {
     crate::shell::recycle(&paths)
+}
+
+/// Used by the compression dialog before it truncates an existing target.
+#[tauri::command]
+pub fn path_exists(path: String) -> bool {
+    Path::new(&path).exists()
+}
+
+/// Reveal an extraction destination in the platform file manager.  This takes a
+/// path argument directly rather than composing a shell command, so names with
+/// quotes or metacharacters cannot become executable text.
+#[tauri::command]
+pub fn open_file(path: String) -> Result<(), String> {
+    let target = Path::new(&path);
+    if !target.is_file() {
+        return Err(format!("檔案不存在：{path}"));
+    }
+
+    #[cfg(target_os = "windows")]
+    let mut command = std::process::Command::new("explorer.exe");
+    #[cfg(target_os = "macos")]
+    let mut command = std::process::Command::new("open");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = std::process::Command::new("xdg-open");
+    #[cfg(not(any(target_os = "windows", target_os = "macos", unix)))]
+    return Err("此平台尚未支援開啟檔案".into());
+
+    #[cfg(any(target_os = "windows", target_os = "macos", unix))]
+    {
+        command
+            .arg(target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("無法開啟檔案：{e}"))
+    }
+}
+
+#[tauri::command]
+pub fn reveal_path(path: String) -> Result<(), String> {
+    let target = Path::new(&path);
+    if !target.is_dir() {
+        return Err(format!("目標資料夾不存在：{path}"));
+    }
+
+    #[cfg(target_os = "windows")]
+    let mut command = std::process::Command::new("explorer.exe");
+    #[cfg(target_os = "macos")]
+    let mut command = std::process::Command::new("open");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = std::process::Command::new("xdg-open");
+    #[cfg(not(any(target_os = "windows", target_os = "macos", unix)))]
+    return Err("此平台尚未支援開啟資料夾".into());
+
+    #[cfg(any(target_os = "windows", target_os = "macos", unix))]
+    {
+        command
+            .arg(target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("無法開啟資料夾：{e}"))
+    }
 }

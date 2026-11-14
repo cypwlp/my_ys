@@ -22,6 +22,7 @@ pub enum EngineError {
     Corrupt(String),
     PathTraversal(String),
     DiskFull,
+    Quota(String),
     Cancelled,
     Io(String),
 }
@@ -41,6 +42,7 @@ impl EngineError {
             EngineError::PathTraversal(_) => "已阻擋越界路徑，其餘檔案照常解出",
             EngineError::EngineUnavailable(_) => "請安裝 7-Zip 或在設定中指定路徑",
             EngineError::DiskFull => "磁碟空間不足",
+            EngineError::Quota(_) => "已超過本次解壓上限，其他檔案未被寫入",
             _ => return None,
         })
     }
@@ -57,6 +59,7 @@ impl std::fmt::Display for EngineError {
             EngineError::Corrupt(x) => format!("壓縮包損毀：{x}"),
             EngineError::PathTraversal(x) => format!("越界路徑：{x}"),
             EngineError::DiskFull => "磁碟空間不足".into(),
+            EngineError::Quota(x) => format!("解壓上限：{x}"),
             EngineError::Cancelled => "已取消".into(),
             EngineError::Io(x) => format!("I/O 錯誤：{x}"),
         };

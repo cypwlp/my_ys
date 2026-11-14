@@ -16,7 +16,7 @@ import {
   Typography,
 } from "@mui/material";
 import { PlaylistAdd, DeleteOutline } from "@mui/icons-material";
-import { inTauri } from "./api";
+import { api, inTauri } from "./api";
 import type { CompressOptions, Format, Settings } from "./types";
 
 const FORMATS: { value: Format; label: string; writable: boolean }[] = [
@@ -24,11 +24,11 @@ const FORMATS: { value: Format; label: string; writable: boolean }[] = [
   { value: "Zip", label: "ZIP（相容性最好）", writable: true },
   { value: "TarGz", label: "tar.gz（Unix 常見）", writable: true },
   { value: "TarBz2", label: "tar.bz2（比 gz 小、比 gz 慢）", writable: true },
+  { value: "TarZst", label: "tar.zst（壓縮比與速度均衡）", writable: true },
   { value: "Tar", label: "tar（不壓縮，只打包）", writable: true },
-  // Read-only here: the pure-Rust decoders exist but no encoder, and this machine
-  // has no C compiler for zstd/xz2. Listing them as creatable would be a lie.
+  // Read-only here: tar.xz needs a two-step encoder that no available engine
+  // currently completes correctly, so offering it would create a misnamed file.
   { value: "TarXz", label: "tar.xz（僅能讀取）", writable: false },
-  { value: "TarZst", label: "tar.zst（僅能讀取）", writable: false },
   { value: "Rar", label: "RAR（僅能讀取，需完整 7-Zip）", writable: false },
 ];
 
@@ -54,18 +54,46 @@ export default function CompressDialog({
   const [password, setPassword] = useState("");
   const [header, setHeader] = useState(false);
   const [sources, setSources] = useState<string[]>(initialSources);
+  const [confirmOverwrite, setConfirmOverwrite] = useState(false);
+  const [availableFormats, setAvailableFormats] = useState<Format[]>(FORMATS.filter((f) => f.writable).map((f) => f.value));
 
   // Re-open with the current selection instead of whatever the last time left behind.
   useEffect(() => {
-    if (open) {
-      setArchive(suggestedArchive);
-      setSources(initialSources);
-      setFormat(settings.defaultFormat);
-      setLevel(settings.level);
-      setThreads(settings.threads);
-      setPassword("");
-      setHeader(false);
-    }
+    if (!open) return;
+    setArchive(suggestedArchive);
+    setSources(initialSources);
+    setFormat(settings.defaultFormat);
+    setLevel(settings.level);
+    setThreads(settings.threads);
+    setPassword("");
+    setHeader(false);
+    setConfirmOverwrite(false);
+    if (!inTauri) return;
+
+    void api.engines().then((rows) => {
+      const aliases: Record<string, Format> = {
+        "7z": "SevenZip",
+        zip: "Zip",
+        tar: "Tar",
+        "tar.gz": "TarGz",
+        "tar.bz2": "TarBz2",
+        "tar.zst": "TarZst",
+      };
+      const writable = new Set<Format>();
+      for (const row of rows) {
+        for (const [label, canWrite] of row.formats) {
+          const format = aliases[label.toLowerCase()];
+          if (format && canWrite) writable.add(format);
+        }
+      }
+      const formats = FORMATS.filter((f) => f.writable && writable.has(f.value)).map((f) => f.value);
+      setAvailableFormats(formats);
+      if (formats.length > 0 && !formats.includes(settings.defaultFormat)) {
+        setFormat(formats[0]);
+      }
+    }).catch(() => {
+      // Keep the conservative built-in list if engine probing fails.
+    });
   }, [open, suggestedArchive, initialSources, settings]);
 
   const addSources = async () => {
@@ -80,10 +108,34 @@ export default function CompressDialog({
     setSources((s) => [...new Set([...s, ...list])]);
   };
 
-  const writable = FORMATS.filter((f) => f.writable);
-  const invalid = sources.length === 0 || !archive.trim();
+  const writable = FORMATS.filter((f) => f.writable && availableFormats.includes(f.value));
+  const invalid = sources.length === 0 || !archive.trim() || writable.length === 0;
+
+  const submit = () => onStart({
+    archive: archive.trim(),
+    sources,
+    format,
+    password: password || undefined,
+    headerEncryption: header && !!password,
+    level,
+    threads,
+  });
+
+  const start = async () => {
+    const target = archive.trim();
+    try {
+      if (await api.pathExists(target)) {
+        setConfirmOverwrite(true);
+        return;
+      }
+    } catch {
+      // If the probe fails, the engine's own error remains the authoritative result.
+    }
+    submit();
+  };
 
   return (
+    <>
     <Dialog open={open} onClose={onClose} fullWidth maxWidth="xs"
         PaperProps={{ sx: { maxHeight: "88vh" } }}
       >
@@ -93,7 +145,10 @@ export default function CompressDialog({
           <TextField
             label="壓縮包名稱"
             value={archive}
-            onChange={(e) => setArchive(e.target.value)}
+            onChange={(e) => {
+              setArchive(e.target.value);
+              setConfirmOverwrite(false);
+            }}
             helperText="含完整路徑；副檔名會決定預設格式"
           />
 
@@ -127,7 +182,7 @@ export default function CompressDialog({
             label="格式"
             value={format}
             onChange={(e) => setFormat(e.target.value as Format)}
-            helperText="標示「僅能讀取」的格式沒有純 Rust 編碼器；這台機器也沒有 C 編譯器可以補上"
+            helperText="清單只顯示目前引擎實際能建立的格式"
           >
             {writable.map((f) => (
               <MenuItem key={f.value} value={f.value}>
@@ -187,17 +242,7 @@ export default function CompressDialog({
             <Button
               variant="contained"
               disabled={invalid}
-              onClick={() =>
-                onStart({
-                  archive: archive.trim(),
-                  sources,
-                  format,
-                  password: password || undefined,
-                  headerEncryption: header && !!password,
-                  level,
-                  threads,
-                })
-              }
+              onClick={() => void start()}
             >
               開始壓縮
             </Button>
@@ -205,5 +250,31 @@ export default function CompressDialog({
         </Tooltip>
       </DialogActions>
     </Dialog>
+
+    <Dialog open={confirmOverwrite} onClose={() => setConfirmOverwrite(false)} maxWidth="xs" fullWidth>
+      <DialogTitle>目標檔案已存在</DialogTitle>
+      <DialogContent>
+        <Typography variant="body2" color="text.secondary" sx={{ wordBreak: "break-all" }}>
+          {archive.trim()}
+        </Typography>
+        <Typography variant="body2" sx={{ mt: 1.5 }}>
+          繼續壓縮會覆蓋這個檔案。若只是要保留舊檔，請先改名。
+        </Typography>
+      </DialogContent>
+      <DialogActions>
+        <Button onClick={() => setConfirmOverwrite(false)}>返回改名</Button>
+        <Button
+          color="error"
+          variant="contained"
+          onClick={() => {
+            setConfirmOverwrite(false);
+            submit();
+          }}
+        >
+          覆蓋並壓縮
+        </Button>
+      </DialogActions>
+    </Dialog>
+    </>
   );
 }
