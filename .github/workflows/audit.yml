@@ -1,0 +1,30 @@
+name: Dependency audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly, so a new advisory against an unchanged lock still gets noticed.
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-audit
+
+      # Two locks: the workspace (core + cli) and the detached Tauri shell.
+      # Both are checked because the shell pulls crates the workspace never sees.
+      - name: Audit workspace lock
+        run: cargo audit --file Cargo.lock
+
+      - name: Audit Tauri shell lock
+        run: cargo audit --file src-tauri/Cargo.lock
