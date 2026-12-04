@@ -19,7 +19,7 @@ bzip2 = "0.6"
 lzma-rs = "0.3"
 ruzstd = "0.9"
 # Pure-Rust only: "zstd"/"lzma" would drag in C code and this machine has no C compiler.
-zip = { version = "2", default-features = false, features = ["deflate", "time"] }
+zip = { version = "9", default-features = false, features = ["deflate", "time"] }
 
 # No dev-dependencies: `tempfile` pulls getrandom -> windows-sys, and windows-sys
 # needs dlltool, which is not installed here.  The tests carry a 20-line temp-dir
