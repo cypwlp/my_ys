@@ -163,18 +163,40 @@ jobs:
           }
           $overlay | ConvertTo-Json -Depth 8 | Set-Content -Path 'src-tauri/tauri.signing.json' -Encoding utf8
 
+      # A stale certificate secret must not sink the release: if the signed build
+      # fails, retry once without any signing environment so the installers still
+      # get published (unsigned, and without latest.json).
       - name: Build bundles (Windows signed)
         if: runner.os == 'Windows' && env.WINDOWS_CERTIFICATE != ''
         shell: pwsh
         env:
           EXTRA_CONFIG: ${{ steps.signing.outputs.signed == 'false' && '--config src-tauri/tauri.unsigned.json' || '' }}
-        run: npm run tauri -- build ${{ matrix.args }} --config src-tauri/tauri.signing.json $env:EXTRA_CONFIG
+        run: |
+          npm run tauri -- build ${{ matrix.args }} --config src-tauri/tauri.signing.json $env:EXTRA_CONFIG
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning 'Signed build failed (stale certificate?); retrying unsigned.'
+            Remove-Item Env:WINDOWS_CERTIFICATE -ErrorAction SilentlyContinue
+            Remove-Item Env:WINDOWS_CERTIFICATE_PASSWORD -ErrorAction SilentlyContinue
+            npm run tauri -- build ${{ matrix.args }} --config src-tauri/tauri.unsigned.json
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Build bundles
         if: runner.os != 'Windows' || env.WINDOWS_CERTIFICATE == ''
         env:
           EXTRA_CONFIG: ${{ steps.signing.outputs.signed == 'false' && '--config src-tauri/tauri.unsigned.json' || '' }}
-        run: npm run tauri -- build ${{ matrix.args }} $EXTRA_CONFIG
+        run: |
+          set +e
+          npm run tauri -- build ${{ matrix.args }} $EXTRA_CONFIG
+          status=$?
+          set -e
+          if [ $status -ne 0 ] && [ -n "${APPLE_CERTIFICATE:-}${WINDOWS_CERTIFICATE:-}" ]; then
+            echo "::warning::Signed build failed (stale certificate?); retrying unsigned."
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+            npm run tauri -- build ${{ matrix.args }} --config src-tauri/tauri.unsigned.json
+          elif [ $status -ne 0 ]; then
+            exit $status
+          fi
 
       - name: Collect Windows assets
         if: runner.os == 'Windows'
