@@ -110,12 +110,19 @@ jobs:
             package-lock.json
             web/package-lock.json
 
-      - name: Verify updater signing key
+      # A missing updater key must not block the release: build unsigned bundles
+      # without updater artifacts and publish them without latest.json. Users then
+      # update manually instead of silently getting an unusable manifest.
+      - name: Check updater signing key
+        id: signing
         shell: bash
         run: |
-          if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
-            echo "::error::Set the TAURI_SIGNING_PRIVATE_KEY repository secret before building a release."
-            exit 1
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not set; the release will be unsigned and latest.json will be skipped."
+            node -e "const fs=require('fs');fs.writeFileSync('src-tauri/tauri.unsigned.json', JSON.stringify({bundle:{createUpdaterArtifacts:false}}, null, 2))"
           fi
 
       - name: Install Linux build dependencies
@@ -159,11 +166,15 @@ jobs:
       - name: Build bundles (Windows signed)
         if: runner.os == 'Windows' && env.WINDOWS_CERTIFICATE != ''
         shell: pwsh
-        run: npm run tauri -- build ${{ matrix.args }} --config src-tauri/tauri.signing.json
+        env:
+          EXTRA_CONFIG: ${{ steps.signing.outputs.signed == 'false' && '--config src-tauri/tauri.unsigned.json' || '' }}
+        run: npm run tauri -- build ${{ matrix.args }} --config src-tauri/tauri.signing.json $env:EXTRA_CONFIG
 
       - name: Build bundles
         if: runner.os != 'Windows' || env.WINDOWS_CERTIFICATE == ''
-        run: npm run tauri -- build ${{ matrix.args }}
+        env:
+          EXTRA_CONFIG: ${{ steps.signing.outputs.signed == 'false' && '--config src-tauri/tauri.unsigned.json' || '' }}
+        run: npm run tauri -- build ${{ matrix.args }} $EXTRA_CONFIG
 
       - name: Collect Windows assets
         if: runner.os == 'Windows'
@@ -178,8 +189,11 @@ jobs:
           $setupName = "QuickArc-$env:RELEASE_TAG-windows-x64-setup.exe"
           Copy-Item $setup.FullName "release-assets/$setupName"
           $setupSig = "$($setup.FullName).sig"
-          if (-not (Test-Path $setupSig)) { throw 'NSIS updater signature was not produced' }
-          Copy-Item $setupSig "release-assets/$setupName.sig"
+          if (Test-Path $setupSig) {
+            Copy-Item $setupSig "release-assets/$setupName.sig"
+          } else {
+            Write-Host 'No NSIS signature (unsigned build); skipping.'
+          }
 
       - name: Collect Linux assets
         if: runner.os == 'Linux'
@@ -193,7 +207,7 @@ jobs:
           test -n "$deb" || { echo 'DEB was not produced'; exit 1; }
           app_name="QuickArc-${RELEASE_TAG}-linux-x86_64.AppImage"
           cp "$appimage" "release-assets/$app_name"
-          cp "$appimage.sig" "release-assets/$app_name.sig"
+          if [ -f "$appimage.sig" ]; then cp "$appimage.sig" "release-assets/$app_name.sig"; fi
           cp "$deb" "release-assets/QuickArc-${RELEASE_TAG}-linux-amd64.deb"
 
       - name: Collect macOS assets
@@ -206,11 +220,14 @@ jobs:
           dmg=$(find "$root/dmg" -maxdepth 1 -name '*.dmg' | head -n1)
           app_tar=$(find "$root/macos" -maxdepth 1 -name '*.app.tar.gz' | head -n1)
           test -n "$dmg" || { echo 'DMG was not produced'; exit 1; }
-          test -n "$app_tar" || { echo 'macOS updater archive was not produced'; exit 1; }
           cp "$dmg" "release-assets/QuickArc-${RELEASE_TAG}-macos-universal.dmg"
-          app_name="QuickArc-${RELEASE_TAG}-macos-universal.app.tar.gz"
-          cp "$app_tar" "release-assets/$app_name"
-          cp "$app_tar.sig" "release-assets/$app_name.sig"
+          if [ -n "$app_tar" ]; then
+            app_name="QuickArc-${RELEASE_TAG}-macos-universal.app.tar.gz"
+            cp "$app_tar" "release-assets/$app_name"
+            if [ -f "$app_tar.sig" ]; then cp "$app_tar.sig" "release-assets/$app_name.sig"; fi
+          else
+            echo 'No updater archive (unsigned build); skipping.'
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
@@ -237,11 +254,15 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          python tools/make_latest_json.py \
-            --assets release-assets \
-            --tag "$RELEASE_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --notes .github/release-notes.md
+          if ls release-assets/*.sig >/dev/null 2>&1; then
+            python tools/make_latest_json.py \
+              --assets release-assets \
+              --tag "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --notes .github/release-notes.md
+          else
+            echo "Unsigned build: skipping latest.json (the updater stays on the last signed release)."
+          fi
           cd release-assets
           sha256sum * > SHA256SUMS
       - uses: softprops/action-gh-release@v2
