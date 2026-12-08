@@ -102,6 +102,14 @@ python tools/fetch_7zip.py --platform auto
 
 私鑰與產生的 `src-tauri/tauri.signing.json` 已被 `.gitignore` 排除。不要提交 `.tauri/`。
 
+**沒有金鑰時的行為**（v0.2.4 起）：release workflow 不再直接失敗，而是
+
+1. 以 `bundle.createUpdaterArtifacts=false` 建置、跳過 `.sig` 與 `latest.json`；
+2. 若簽章流程中途失敗（憑證過期等），會依建置輸出判斷是「簽章問題」才重試無簽章建置，編譯錯誤仍會讓 job 失敗；
+3. 已安裝的用戶不會收到自動更新（沒有 `latest.json`），需要手動下載新安裝檔。
+
+要恢復自動更新，補回上面兩個 `TAURI_SIGNING_*` secret 後重新打 tag 即可，已簽章路徑不變。
+
 ## 設定位置
 
 - Windows：`%APPDATA%\QuickArc\settings.json`
