@@ -378,14 +378,14 @@ dependencies = [
 
 [[package]]
 name = "qarc-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "qarc-core",
 ]
 
 [[package]]
 name = "qarc-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bzip2",
  "digest",
