@@ -172,30 +172,42 @@ jobs:
         env:
           EXTRA_CONFIG: ${{ steps.signing.outputs.signed == 'false' && '--config src-tauri/tauri.unsigned.json' || '' }}
         run: |
-          npm run tauri -- build ${{ matrix.args }} --config src-tauri/tauri.signing.json $env:EXTRA_CONFIG
+          npm run tauri -- build ${{ matrix.args }} --config src-tauri/tauri.signing.json $env:EXTRA_CONFIG 2>&1 | Tee-Object -FilePath build.log
           if ($LASTEXITCODE -ne 0) {
-            Write-Warning 'Signed build failed (stale certificate?); retrying unsigned.'
-            Remove-Item Env:WINDOWS_CERTIFICATE -ErrorAction SilentlyContinue
-            Remove-Item Env:WINDOWS_CERTIFICATE_PASSWORD -ErrorAction SilentlyContinue
-            npm run tauri -- build ${{ matrix.args }} --config src-tauri/tauri.unsigned.json
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $log = Get-Content build.log -Raw
+            if ($log -match 'codesign|signing certificate|signtool|SignTool|signing key') {
+              Write-Warning 'Signing failed (stale certificate?); retrying unsigned.'
+              Remove-Item Env:WINDOWS_CERTIFICATE -ErrorAction SilentlyContinue
+              Remove-Item Env:WINDOWS_CERTIFICATE_PASSWORD -ErrorAction SilentlyContinue
+              npm run tauri -- build ${{ matrix.args }} --config src-tauri/tauri.unsigned.json
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } else {
+              exit $LASTEXITCODE
+            }
           }
 
       - name: Build bundles
         if: runner.os != 'Windows' || env.WINDOWS_CERTIFICATE == ''
+        # Windows defaults to pwsh; this step is a bash script.
+        shell: bash
         env:
           EXTRA_CONFIG: ${{ steps.signing.outputs.signed == 'false' && '--config src-tauri/tauri.unsigned.json' || '' }}
         run: |
           set +e
-          npm run tauri -- build ${{ matrix.args }} $EXTRA_CONFIG
-          status=$?
+          npm run tauri -- build ${{ matrix.args }} $EXTRA_CONFIG 2>&1 | tee build.log
+          status=${PIPESTATUS[0]}
           set -e
-          if [ $status -ne 0 ] && [ -n "${APPLE_CERTIFICATE:-}${WINDOWS_CERTIFICATE:-}" ]; then
-            echo "::warning::Signed build failed (stale certificate?); retrying unsigned."
-            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
-            npm run tauri -- build ${{ matrix.args }} --config src-tauri/tauri.unsigned.json
-          elif [ $status -ne 0 ]; then
-            exit $status
+          if [ $status -ne 0 ]; then
+            # Only retry when the failure is about signing; a compile error must
+            # stay a compile error. GitHub masks secret values, so checking the
+            # environment is not reliable, but the tool output is.
+            if grep -qiE "codesign|SecKeychainItemImport|signing certificate|signing key|signtool" build.log; then
+              echo "::warning::Signing failed (stale certificate?); retrying unsigned."
+              unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+              npm run tauri -- build ${{ matrix.args }} --config src-tauri/tauri.unsigned.json
+            else
+              exit $status
+            fi
           fi
 
       - name: Collect Windows assets
